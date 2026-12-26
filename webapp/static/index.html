@@ -1,0 +1,1008 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EH 鞋履打标工作台</title>
+<link rel="stylesheet" href="/static/style.css?v=2026122520">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">EH</div>
+    <div>
+      <h1>鞋履打标工作台</h1>
+      <div class="sub">CNN 识别 → 人工确认 → 归入正 / 负样本</div>
+    </div>
+  </div>
+  <nav class="page-nav" aria-label="主菜单">
+    <button id="navTagBtn" class="page-tab active" type="button">打标台</button>
+    <button id="navSamplesBtn" class="page-tab" type="button">样本管理</button>
+    <button id="navLogsBtn" class="page-tab" type="button">操作日志</button>
+  </nav>
+  <div class="top-right">
+    <div class="model" id="modelInfo">模型加载中…</div>
+    <button id="taskCenterBtn" class="btn ghost small" title="统一查看识别、训练、查重与健康检查任务">任务中心 <span id="taskCenterBadge" class="ux-dot" hidden>0</span></button>
+    <button id="trainBtn" class="btn ghost small" title="集中管理增量训练、实验追溯、模型发布与验证集">训练控制台</button>
+    <button id="historyBtn" class="btn ghost small">历史</button>
+    <button id="settingsBtn" class="btn ghost small">设置</button>
+    <button id="shortcutsBtn" class="btn ghost small" title="快捷键说明（按 ? 键）">?</button>
+  </div>
+</header>
+
+<main id="tagPage">
+  <div class="tag-shell">
+  <section class="panel">
+    <div class="row">
+      <input id="folderPath" class="path" placeholder="输入图片 / 压缩包所在文件夹路径，或点击“选择文件夹”">
+      <button id="pickBtn" class="btn ghost">选择文件夹</button>
+      <button id="scanBtn" class="btn primary">开始识别</button>
+    </div>
+    <div class="row">
+      <label class="filebtn">
+        选择图片 / 压缩包
+        <input id="fileInput" type="file" multiple accept="image/*,.zip,.rar">
+      </label>
+      <span class="hint">支持 jpg / png / webp / zip / rar；压缩包自动解压识别</span>
+      <button id="clearBtn" class="btn ghost small">清空列表</button>
+      <button id="resumeBtn" class="btn green small" hidden>恢复识别</button>
+    </div>
+    <div class="row reason-row">
+      <label for="reason">负样本原因</label>
+      <div id="reasonCombo" class="combo">
+        <input id="reason" class="reason" placeholder="选择或输入原因" autocomplete="off">
+        <button id="reasonToggle" class="combo-toggle" type="button" aria-label="展开">▾</button>
+        <div id="reasonMenu" class="combo-menu" hidden></div>
+      </div>
+      <button id="reasonCfgBtn" class="btn ghost small">配置</button>
+      <span class="hint">复制到负样本时写入 json / csv 的“原因”</span>
+    </div>
+  </section>
+
+  <section class="status">
+    <div id="statusText">就绪</div>
+    <div id="counts"></div>
+    <div id="roots"></div>
+  </section>
+
+  <section id="progress" class="progress" hidden>
+    <div class="progress-bar"><div id="progressFill" class="progress-fill"></div></div>
+    <div class="progress-foot">
+      <div id="progressText" class="progress-text"></div>
+      <button id="stopBtn" class="btn red small" hidden>强制停止</button>
+    </div>
+  </section>
+
+  <section id="bulkbar" class="bulkbar" hidden>
+    <label class="check"><input type="checkbox" id="selectAll"> 全选</label>
+    <button id="selectTodoBtn" class="btn ghost small">未操作（0）</button>
+    <button id="selectLowBtn" class="btn ghost small">低置信样本 0-50%（0）</button>
+    <button id="selectMidBtn" class="btn ghost small">中置信样本 50-75%（0）</button>
+    <button id="selectMidHighBtn" class="btn ghost small">中高置信样本 76-89%（0）</button>
+    <button id="selectConfBtn" class="btn ghost small">高置信样本 ≥90%（0）</button>
+    <button id="selectSkipBtn" class="btn ghost small">无鞋/跳过项（0）</button>
+    <button id="selectReviewBtn" class="btn ghost small" title="跟高待复核或置信度不足、需要人工确认的项目">需人工识别（0）</button>
+    <button id="filterAllBtn" class="btn ghost small active">全部（0）</button>
+    <span id="selCount">已选 0</span>
+    <span id="moveLog" class="move-log">已移正样本 0 · 已移负样本 0</span>
+    <div class="spacer"></div>
+    <button id="bulkPos" class="btn primary" title="按框自动归类：有正框进正样本，有负框进负样本，正负都有则正负一起加，无框默认进负样本">批量复制样本</button>
+  </section>
+
+  <section id="tagFilterBar" class="samples-filters tag-filter-bar" hidden>
+    <button id="tagFlatBtn" class="btn ghost small" type="button" title="切换文件夹分层浏览或平铺显示全部图片">平铺全部</button>
+    <input id="tagSearch" class="path tag-search" placeholder="搜索文件名 / 相对路径" spellcheck="false">
+    <span class="samples-filter-group">
+      <label class="sf">跟高<select id="tfH"></select></label>
+      <label class="sf">透明<select id="tfT"></select></label>
+      <label class="sf">鞋型<select id="tfB"></select></label>
+      <label class="sf-check"><input type="checkbox" id="tfG">木履</label>
+      <label class="sf">鱼嘴<select id="tfFish"></select></label>
+      <label class="sf-check"><input type="checkbox" id="tfHard">人工标签</label>
+      <label class="sf-check"><input type="checkbox" id="tfDet">人工画框</label>
+      <label class="sf">正框数量
+        <select id="tfBoxes">
+          <option value="">全部</option>
+          <option value="0">正0</option>
+          <option value="1">正1</option>
+          <option value="2">正2</option>
+          <option value="3+">正3+</option>
+        </select>
+      </label>
+      <label class="sf">负框数量
+        <select id="tfNegBoxes">
+          <option value="">全部</option>
+          <option value="0">无负框</option>
+          <option value="any">有负框</option>
+          <option value="1">负1</option>
+          <option value="2+">负2+</option>
+        </select>
+      </label>
+    </span>
+    <button id="tagFilterReset" class="btn ghost small" type="button">重置筛选</button>
+  </section>
+
+  <section id="folderNav" class="folder-nav" hidden>
+    <button id="folderUp" class="btn ghost small" title="返回上一级">↑ 上一级</button>
+    <div id="folderCrumbs" class="folder-crumbs"></div>
+    <span id="folderStat" class="folder-stat"></span>
+  </section>
+
+  <div class="tag-body">
+  <section id="folderGrid" class="folder-grid" hidden></section>
+  <section id="grid" class="grid"></section>
+  </div>
+  </div>
+  <div id="folderPager" class="folder-pager" hidden>
+    <button id="folderPrev" class="btn ghost small" type="button">上一页</button>
+    <span id="folderPages" class="samples-pages"></span>
+    <button id="folderNext" class="btn ghost small" type="button">下一页</button>
+    <span id="folderPageInfo" class="hint">-</span>
+    <label class="samples-pagesize">每页
+      <input id="folderPageSize" class="pagesize-input" type="number" min="1" max="500" step="1" list="pageSizePresets" value="20" inputmode="numeric">
+    </label>
+  </div>
+  <div id="tagImgPager" class="folder-pager tag-img-pager" hidden>
+    <button id="tagImgPrev" class="btn ghost small" type="button">上一页</button>
+    <span id="tagImgPages" class="samples-pages"></span>
+    <button id="tagImgNext" class="btn ghost small" type="button">下一页</button>
+    <span id="tagImgPageInfo" class="hint">-</span>
+    <span class="samples-jump">跳至
+      <input id="tagImgJump" class="samples-jump-input" type="number" min="1" step="1" inputmode="numeric"> 页
+    </span>
+    <label class="samples-pagesize">每页
+      <input id="tagImgPageSize" class="pagesize-input" type="number" min="1" max="500" step="1" list="pageSizePresets" value="60" inputmode="numeric">
+    </label>
+  </div>
+</main>
+
+<div id="floatBar" class="float-bar" hidden>
+  <div class="float-head">
+    <span>批量操作</span>
+    <span id="floatCount">已选 0</span>
+  </div>
+  <div id="copyProgress" class="float-progress" hidden>
+    <div class="progress-bar"><div id="copyFill" class="progress-fill"></div></div>
+    <div id="copyText" class="progress-text"></div>
+  </div>
+  <div class="float-tags">
+    <label>跟高<select id="bulkH"></select></label>
+    <label>透明<select id="bulkT"></select></label>
+    <label>鞋型
+      <div id="bulkCGroup" class="c-checks">
+        <label><input type="checkbox" value="-1">跳过特征</label>
+        <label><input type="checkbox" value="一字带">一字带</label>
+        <label><input type="checkbox" value="全包">全包</label>
+        <label><input type="checkbox" value="半包">半包</label>
+      </div>
+    </label>
+    <label>鱼嘴<select id="bulkFish"></select></label>
+  </div>
+  <div class="float-actions">
+    <button id="floatBoxesToPos" class="btn ghost small" title="将已选图片的所有框（含负框）统一转为正框" disabled>框转正框</button>
+    <button id="floatBoxesToNeg" class="btn ghost small" title="将已选图片的所有框（含正框）统一转为负框" disabled>框转负框</button>
+  </div>
+  <div class="float-actions">
+    <button id="floatPos" class="btn primary small" title="按框自动归类：有正框进正样本，有负框进负样本，正负都有则正负一起加，无框默认进负样本">批量复制样本</button>
+  </div>
+  <div class="float-actions">
+    <button id="floatUndo" class="btn ghost small">撤回本次复制</button>
+    <button id="floatClearSel" class="btn ghost small">取消勾选</button>
+  </div>
+</div>
+
+<div id="floatingNavDock" class="floating-nav-dock" title="按住任意按钮可拖动整个悬浮条位置">
+  <button id="scrollTopBtn" class="scroll-top-btn" type="button" title="回到页面顶部（按住可拖动）" aria-label="回到页面顶部">
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 2.8L2.8 8h3.1v5.2h4.2V8h3.1L8 2.8z" fill="currentColor"/></svg>
+    <span>TOP</span>
+  </button>
+  <button id="floatBackBtn" class="scroll-top-btn" type="button" title="返回上一个目录（按住可拖动）" aria-label="返回上一个目录">
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2.8 8L8 2.8v3.1h5.2v4.2H8v3.1L2.8 8z" fill="currentColor"/></svg>
+    <span>BACK</span>
+  </button>
+  <button id="floatNextBtn" class="scroll-top-btn" type="button" title="还原上次的目录（按住可拖动）" aria-label="还原上次的目录">
+    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M13.2 8L8 2.8v3.1H2.8v4.2H8v3.1L13.2 8z" fill="currentColor"/></svg>
+    <span>NEXT</span>
+  </button>
+</div>
+
+<div id="overlay" class="overlay" hidden>
+  <div class="spinner"></div>
+  <div id="overlayText">识别中，请稍候…</div>
+</div>
+<div id="toast" class="toast" hidden></div>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-bg" id="modalBg"></div>
+  <img id="modalImg" alt="">
+  <button id="modalSplitBtn" class="btn ghost modal-split">拆单人</button>
+  <div class="modal-hint">滚轮缩放 · 拖动查看 · 双击还原</div>
+</div>
+
+<div id="folderModal" class="settings-modal folder-modal" hidden>
+  <div class="settings-bg" id="folderBg"></div>
+  <div class="settings-panel folder-panel">
+    <h2 id="fpTitle">选择文件夹</h2>
+    <div class="folder-bar">
+      <button id="fpUp" class="btn ghost small" title="上一级">↑</button>
+      <input id="fpPath" class="path" spellcheck="false" autocomplete="off">
+      <button id="fpGo" class="btn ghost small">转到</button>
+    </div>
+    <div class="folder-body">
+      <div id="fpDrives" class="folder-drives"></div>
+      <div id="fpList" class="folder-list"></div>
+    </div>
+    <div class="folder-sel">
+      <span id="fpLabel">当前选择：</span>
+      <span id="fpSel" class="folder-sel-path">此电脑</span>
+    </div>
+    <div class="settings-actions">
+      <button id="fpCancel" class="btn ghost">取消</button>
+      <button id="fpConfirm" class="btn primary" disabled>选择此文件夹</button>
+    </div>
+  </div>
+</div>
+
+<div id="reasonModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="reasonBg"></div>
+  <div class="settings-panel">
+    <h2>配置负样本原因</h2>
+    <p class="hint">每行一个原因，可添加、修改、删除；保存后可在「负样本原因」下拉框中选择。</p>
+    <div id="reasonRows" class="reason-rows"></div>
+    <button id="reasonAddRow" class="btn ghost small">添加一行</button>
+    <div class="settings-actions">
+      <button id="reasonCancel" class="btn ghost">取消</button>
+      <button id="reasonSave" class="btn primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="settingsModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="settingsBg"></div>
+  <div class="settings-panel">
+    <h2>设置</h2>
+    <label class="setting-field">正样本目录
+      <div class="setting-row">
+        <input id="setPos" class="path" placeholder="例如 H:\EH视觉识别插件\正样本">
+        <button id="setPosPick" class="btn ghost small">选择</button>
+      </div>
+    </label>
+    <label class="setting-field">负样本目录
+      <div class="setting-row">
+        <input id="setNeg" class="path" placeholder="例如 H:\EH视觉识别插件\负样本">
+        <button id="setNegPick" class="btn ghost small">选择</button>
+      </div>
+    </label>
+    <div class="setting-grid">
+      <label class="setting-field">超过该大小自动压缩（MB）
+        <input id="setThreshold" type="number" step="0.1" min="0.1">
+      </label>
+      <label class="setting-field">压缩后最大大小（MB）
+        <input id="setMax" type="number" step="0.1" min="0.1">
+      </label>
+    </div>
+    <div class="settings-subtitle">模型与权重</div>
+    <label class="setting-field">模型目录
+      <div class="setting-row">
+        <input id="setModelsDir" class="path" placeholder="例如 H:\EH视觉识别插件\models">
+        <button id="setModelsDirPick" class="btn ghost small">选择</button>
+      </div>
+    </label>
+    <div class="setting-grid">
+      <label class="setting-field">门控模型
+        <select id="setGateModel" class="path"></select>
+      </label>
+      <label class="setting-field">属性模型
+        <select id="setAttrModel" class="path"></select>
+      </label>
+      <label class="setting-field">检测器模型
+        <select id="setDetModel" class="path"></select>
+      </label>
+    </div>
+    <p class="hint">保存后写入模型目录的 active_models.json 并热重载线上引擎；识别或训练进行中时不能切换。</p>
+    <div class="settings-subtitle">PM 插件（LANraragi）访问</div>
+    <label class="setting-field">访问 Token（插件端填写该 Token）
+      <div class="setting-row">
+        <input id="setApiToken" class="path" placeholder="尚未生成，点击右侧「生成」" readonly>
+        <button id="genToken" class="btn ghost small">生成</button>
+        <button id="copyToken" class="btn ghost small">复制</button>
+      </div>
+    </label>
+    <p class="hint">HighHeelCN.pm 只需填写 EH Web 地址与该 Token，即可调用 Web 端模型为压缩包打标；重新生成后旧 Token 立即失效。</p>
+    <label class="setting-field">图片大小
+      <div class="setting-row">
+        <input id="setCardScale" type="range" min="25" max="250" step="5" value="100">
+        <span id="setCardScaleVal" class="setting-value">100%</span>
+      </div>
+    </label>
+    <p class="hint">复制到正/负样本时，超过阈值且大于上限的图片会自动压缩；PNG 转 JPG 会同步更新 tags.json / tags.csv 文件名。</p>
+    <div class="settings-actions">
+      <button id="settingsCancel" class="btn ghost">取消</button>
+      <button id="settingsSave" class="btn primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="historyModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="historyBg"></div>
+  <div class="settings-panel">
+    <h2>历史识别</h2>
+    <p class="hint">最多保存最近 10 条；打开可恢复来源文件夹、全部标签调整和移动状态。「重识未处理项」会保护已编辑/已归档图片，仅用当前最新模型重跑剩余图片。</p>
+    <div id="historyList" class="history-list"></div>
+    <div class="settings-actions">
+      <button id="historyClose" class="btn ghost">关闭</button>
+    </div>
+  </div>
+</div>
+
+<div id="conflictModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="conflictBg"></div>
+  <div class="settings-panel">
+    <h2>发现同名文件</h2>
+    <p id="conflictText" class="hint"></p>
+    <div class="settings-actions">
+      <button id="conflictCancel" class="btn ghost">取消</button>
+      <button id="conflictSkip" class="btn ghost">跳过同名</button>
+      <button id="conflictOverwrite" class="btn red">覆盖</button>
+    </div>
+  </div>
+</div>
+
+<div id="boxModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="boxBg"></div>
+  <div class="box-editor">
+    <div class="box-head">
+      <div class="box-title"><b id="boxTitle">画框</b><span id="boxSub" class="hint"></span><span id="boxCount" class="box-index"></span></div>
+      <div class="box-head-actions">
+        <button id="boxSplitBtn" class="btn ghost small">拆单人</button>
+        <button id="boxCropMode" class="btn ghost small">裁剪单人区域</button>
+        <button id="boxNegDrawMode" class="btn ghost small" type="button" title="切换画品红负框（同图误检负框）；与绿框共存时自动存正负两份副本">画负框（品红）</button>
+        <button id="boxPrev" class="btn ghost small">上一张 (A)</button>
+        <button id="boxNext" class="btn ghost small">下一张 (D)</button>
+        <button id="boxClose" class="btn ghost small">关闭</button>
+      </div>
+    </div>
+    <div class="box-stage"><canvas id="boxCanvas"></canvas></div>
+    <div class="box-labelbar">
+      <div id="boxTagGroups" class="box-tag-groups">
+        <div id="boxOrigRow" class="box-orig-tags" title="模型首次识别结果（只读，不可修改）">原始识别：<span id="boxOrigTags">—</span></div>
+        <div id="boxManualTags" class="box-manual-tags">
+          <span class="box-group-label">人工修改</span>
+          <button id="boxCarryBtn" class="btn ghost small" type="button" title="复制正样本后是否把人工修改继承到下一张">继承 开</button>
+          <label class="box-tag">跟高 <select id="boxH"></select></label>
+          <label class="box-tag">透明 <select id="boxT"></select></label>
+          <div class="box-cbox" id="boxC"></div>
+          <div class="box-cbox" id="boxFish"></div>
+        </div>
+      </div>
+      <div class="spacer"></div>
+      <select id="boxNegReason" class="box-neg-reason" title="负样本原因" hidden></select>
+      <button id="boxPosBtn" class="btn primary" title="按框自动归类：有正框进正样本，有负框进负样本，正负都有则正负一起加，无框默认进负样本">复制样本</button>
+      <button id="boxNegBtn" class="btn red" hidden>复制负样本</button>
+      <button id="boxUndoBtn" class="btn ghost" hidden>撤销复制</button>
+    </div>
+    <div class="box-tools">
+      <button id="boxClear" class="btn ghost">清空所有框（标为无鞋）</button>
+      <button id="boxReset" class="btn ghost">重置为模型预测框</button>
+      <label class="box-refined"><input id="boxRefined" type="checkbox"> 框已确认</label>
+      <button id="boxCropMake" class="btn primary" hidden>生成独立子图</button>
+      <button id="boxCropClear" class="btn ghost small" hidden>清空裁剪框</button>
+      <span id="boxInfo" class="hint"></span>
+      <div class="spacer"></div>
+      <button id="boxSave" class="btn primary">保存到卡片</button>
+    </div>
+  </div>
+</div>
+
+<div id="trainModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="trainBg"></div>
+  <div class="settings-panel train-panel">
+    <div class="train-layout">
+      <div class="train-main">
+        <div class="train-console-head">
+          <h2>训练控制台</h2>
+          <div class="train-console-nav">
+            <button id="trainExpTabBtn" class="btn ghost small" type="button" title="查看训练实验记录与数据/切分指纹">实验追溯</button>
+            <button id="trainRelTabBtn" class="btn ghost small" type="button" title="查看模型发布历史与安全回滚">发布历史 / 回滚</button>
+          </div>
+        </div>
+        <div id="trainCounts" class="train-counts">读取样本清单…</div>
+        <section id="trainValMgmt" class="val-mgmt-card" aria-label="验证集管理"></section>
+        <div class="train-action-group">
+          <div class="train-action-head">
+            <div class="train-action-label">增量微调（基于当前线上权重快速微调 · 可自选轮次）</div>
+            <button class="btn primary small train-all-btn" data-target="all" data-mode="finetune" title="按 检测器 → 门控 → 属性 顺序依次增量微调，使用下方各自设置的轮次与退火">全部训练</button>
+          </div>
+          <div class="train-actions">
+            <div class="train-action-item">
+              <button class="btn ghost" data-target="gate" data-mode="finetune">增量微调门控</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="gate" data-resume-mode="finetune" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="gate" data-ep-mode="finetune" min="1" max="500" step="1" value="10"></label>
+            </div>
+            <div class="train-action-item">
+              <button class="btn ghost" data-target="attr" data-mode="finetune">增量微调属性（soft-h）</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="attr" data-resume-mode="finetune" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="attr" data-ep-mode="finetune" min="1" max="500" step="1" value="12"></label>
+            </div>
+            <div class="train-action-item">
+              <button class="btn ghost" data-target="det" data-mode="finetune">增量微调检测器</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="det" data-resume-mode="finetune" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="det" data-ep-mode="finetune" min="1" max="500" step="1" value="12"></label>
+              <label class="train-ep-wrap">退火<input type="number" class="train-cm-input" data-cm-pct-target="det" data-cm-pct-mode="finetune" min="0" max="50" step="1" value="15">%</label>
+              <span class="train-ep-cm" data-cm-target="det" data-cm-mode="finetune">退火2轮</span>
+            </div>
+          </div>
+        </div>
+        <div class="train-action-group">
+          <div class="train-action-head">
+            <div class="train-action-label">重新训练（全部从官方基座从头重训 · 轮次与检测器退火百分比可自选）</div>
+            <button class="btn retrain small train-all-btn" data-target="all" data-mode="retrain" title="按 检测器 → 门控 → 属性 顺序依次从头重训，使用下方各自设置的轮次与退火">全部训练</button>
+          </div>
+          <div class="train-actions">
+            <div class="train-action-item">
+              <button class="btn ghost retrain" data-target="det" data-mode="retrain">重新训练检测器</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="det" data-resume-mode="retrain" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="det" data-ep-mode="retrain" min="1" max="500" step="1" value="100"></label>
+              <label class="train-ep-wrap">退火<input type="number" class="train-cm-input" data-cm-pct-target="det" data-cm-pct-mode="retrain" min="0" max="50" step="1" value="15">%</label>
+              <span class="train-ep-cm" data-cm-target="det" data-cm-mode="retrain">退火15轮</span>
+            </div>
+            <div class="train-action-item">
+              <button class="btn ghost retrain" data-target="gate" data-mode="retrain">重新训练门控</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="gate" data-resume-mode="retrain" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="gate" data-ep-mode="retrain" min="1" max="500" step="1" value="30"></label>
+            </div>
+            <div class="train-action-item">
+              <button class="btn ghost retrain" data-target="attr" data-mode="retrain">重新训练属性</button>
+              <button class="btn ghost small train-resume-btn" data-resume-target="attr" data-resume-mode="retrain" hidden>续训</button>
+              <label class="train-ep-wrap">轮次<input type="number" class="train-ep-input" data-ep-target="attr" data-ep-mode="retrain" min="1" max="500" step="1" value="45"></label>
+            </div>
+          </div>
+        </div>
+        <div class="train-state-row">
+          <div id="trainState" class="hint">空闲</div>
+          <button id="trainStopBtn" class="btn red small" hidden>停止训练</button>
+        </div>
+        <div id="trainQueueBar" class="train-queue-bar" hidden></div>
+        <div class="train-progress"><div id="trainFill" class="train-fill"></div></div>
+        <div id="trainEpochs" class="train-epochs" hidden></div>
+        <div id="trainMetrics" class="train-metrics"></div>
+        <div class="settings-actions train-footer-actions">
+          <button id="trainClose" class="btn ghost">关闭</button>
+          <div class="train-hot-group" role="group" aria-label="热更新上线">
+            <span class="train-hot-label">热更新上线</span>
+            <button class="btn ghost small train-hot-btn" data-hot="gate" disabled>门控</button>
+            <button class="btn ghost small train-hot-btn" data-hot="attr" disabled>属性</button>
+            <button class="btn ghost small train-hot-btn" data-hot="det" disabled>检测器</button>
+          </div>
+        </div>
+      </div>
+      <aside class="train-side">
+        <div class="train-log-head">
+          <span>实时日志</span>
+          <span id="trainLogName" class="hint"></span>
+          <button id="trainLogBottom" class="btn ghost small">滚到底部</button>
+        </div>
+        <pre id="trainLog" class="train-log">暂无日志，启动训练后会在此实时输出…</pre>
+      </aside>
+    </div>
+  </div>
+</div>
+
+<section id="logsPage" class="logs-page-view" hidden>
+  <div class="logs-page-inner">
+    <div class="logs-head">
+      <h2>操作与识别日志</h2>
+      <span id="logsWarnStat" class="hint"></span>
+      <div class="spacer"></div>
+      <button id="logsRefreshBtn" class="btn ghost small" type="button">刷新</button>
+      <button id="logsClearBtn" class="btn red small" type="button">清空当前筛选</button>
+    </div>
+    <div class="logs-toolbar">
+      <div id="logsScopeTabs" class="logs-tabs">
+        <button class="btn ghost small log-tab active" data-scope="all" data-label="全部" type="button">全部</button>
+        <button class="btn ghost small log-tab" data-scope="tag" data-label="打标台" type="button">打标台</button>
+        <button class="btn ghost small log-tab" data-scope="samples" data-label="样本管理" type="button">样本管理</button>
+      </div>
+      <select id="logsCat" class="path logs-select">
+        <option value="">全部类型</option>
+        <option value="archive">压缩包 / CRC</option>
+        <option value="scan">识别任务</option>
+        <option value="copy">复制样本</option>
+        <option value="undo">撤销复制</option>
+        <option value="pm">PM 插件</option>
+        <option value="train">模型训练</option>
+        <option value="sample_edit">样本编辑</option>
+        <option value="sample_boxes">样本画框</option>
+        <option value="sample_convert">正负互转</option>
+        <option value="sample_delete">样本删除</option>
+        <option value="sample_dedup">查重扫描</option>
+        <option value="sample_health">健康检查</option>
+        <option value="sample_restore">回收站恢复</option>
+        <option value="sample_trash">回收站清理</option>
+        <option value="system">系统 / 接口异常</option>
+      </select>
+      <select id="logsLevel" class="path logs-select">
+        <option value="all">全部级别</option>
+        <option value="warn_error">仅警告与错误</option>
+        <option value="info">正常</option>
+        <option value="warn">警告</option>
+        <option value="error">错误</option>
+      </select>
+      <input id="logsSearch" class="path logs-search" placeholder="搜索压缩包名 / 文件名 / 错误信息" spellcheck="false">
+    </div>
+    <div id="logsList" class="logs-list logs-page-list"></div>
+    <div class="logs-foot">
+      <span id="logsInfo" class="hint"></span>
+      <button id="logsMoreBtn" class="btn ghost small" type="button" hidden>加载更多</button>
+    </div>
+  </div>
+</section>
+
+<section id="samplesPage" class="samples-page-view" hidden>
+  <div class="samples-panel">
+    <div class="samples-head">
+      <div class="samples-title">
+        <h2>样本管理</h2>
+        <span id="samplesCount" class="hint">加载中…</span>
+      </div>
+      <div class="samples-tabs">
+        <button id="samplesTabPos" class="btn ghost small active">正样本</button>
+        <button id="samplesTabNeg" class="btn ghost small">负样本</button>
+      </div>
+      <div class="spacer"></div>
+      <input id="samplesSearch" class="path samples-search" placeholder="搜索文件名 / 相对路径" spellcheck="false">
+      <button id="samplesFlatBtn" class="btn ghost small" title="切换文件夹分层浏览或平铺显示全部匹配样本">平铺全部</button>
+      <button id="samplesDupBtn" class="btn ghost small" title="全量扫描正负样本中的重复或相似照片">筛查重复</button>
+      <button id="samplesHealthBtn" class="btn ghost small" title="只读检查缺图、坏图、异常框、非法标签、孤儿关联与验证集重叠">健康检查</button>
+      <button id="samplesTrashBtn" class="btn ghost small" title="查看与恢复样本删除、互转、覆盖事务备份">回收站</button>
+      <button id="reviewQueueBtn" class="btn ghost small" title="按低置信、标签冲突、误检、缺标签查看待复核队列">复核队列</button>
+      <button id="samplesRefresh" class="btn ghost small">刷新</button>
+    </div>
+    <div id="samplesRetryBar" class="ux-retry-bar" hidden></div>
+
+    <div class="samples-filters">
+      <span id="samplesPosFilters" class="samples-filter-group">
+        <label class="sf">跟高<select id="sfH"></select></label>
+        <label class="sf">透明<select id="sfT"></select></label>
+        <label class="sf">鞋型<select id="sfB"></select></label>
+        <label class="sf-check"><input type="checkbox" id="sfG">木履</label>
+        <label class="sf">鱼嘴<select id="sfFish"></select></label>
+        <label class="sf-check"><input type="checkbox" id="sfHard">人工标签</label>
+        <label class="sf-check"><input type="checkbox" id="sfDet">人工画框</label>
+      </span>
+      <span id="samplesNegFilters" class="samples-filter-group" hidden>
+        <label class="sf">原因<select id="sfReason"><option value="">全部</option></select></label>
+        <input id="sfPath" class="path samples-path" placeholder="按路径筛选（包含）" spellcheck="false">
+        <label class="sf-check"><input type="checkbox" id="sfNegHard">人工标签</label>
+      </span>
+      <label class="sf"><span id="sfBoxesLabel">正框数量</span><select id="sfBoxes"><option value="">全部</option></select></label>
+      <label id="sfNegBoxesWrap" class="sf">关联负框
+        <select id="sfNegBoxes">
+          <option value="">全部</option>
+          <option value="0">无负框</option>
+          <option value="any">有负框</option>
+          <option value="1">负1</option>
+          <option value="2+">负2+</option>
+        </select>
+      </label>
+      <button id="samplesFilterReset" class="btn ghost small">重置筛选</button>
+    </div>
+
+    <div id="samplesFolderNav" class="samples-folder-nav" hidden>
+      <button id="samplesFolderUp" class="btn ghost small" title="返回上一级">↑ 上一级</button>
+      <div id="samplesCrumbs" class="samples-crumbs"></div>
+      <span id="samplesFolderStat" class="hint"></span>
+    </div>
+
+    <div class="samples-body">
+      <div class="samples-listwrap">
+        <div class="samples-listhead">
+          <label class="check"><input type="checkbox" id="samplesAll"> 本页全选</label>
+          <span id="samplesSelInfo" class="hint">已选 0</span>
+        </div>
+        <div class="samples-scroll">
+          <div id="samplesFolderGrid" class="samples-folder-grid" hidden></div>
+          <div id="samplesGrid" class="samples-grid"></div>
+        </div>
+        <div id="samplesFolderPager" class="folder-pager samples-folder-pager" hidden>
+          <button id="samplesFolderPrev" class="btn ghost small" type="button">上一页</button>
+          <span id="samplesFolderPages" class="samples-pages"></span>
+          <button id="samplesFolderNext" class="btn ghost small" type="button">下一页</button>
+          <span id="samplesFolderPageInfo" class="hint">-</span>
+          <label class="samples-pagesize">每页
+            <input id="samplesFolderPageSize" class="pagesize-input" type="number" min="1" max="500" step="1" list="pageSizePresets" value="20" inputmode="numeric">
+          </label>
+        </div>
+        <div id="samplesPager" class="samples-pager">
+          <button id="samplesPrev" class="btn ghost small">上一页</button>
+          <span id="samplesPages" class="samples-pages"></span>
+          <button id="samplesNext" class="btn ghost small">下一页</button>
+          <span id="samplesPageInfo" class="hint">-</span>
+          <span class="samples-jump">跳至
+            <input id="samplesJump" class="samples-jump-input" type="number" min="1" step="1" inputmode="numeric"> 页
+          </span>
+          <label class="samples-pagesize">每页
+            <input id="samplesPageSize" class="pagesize-input" type="number" min="1" max="500" step="1" list="pageSizePresets" value="60" inputmode="numeric">
+          </label>
+        </div>
+        <datalist id="pageSizePresets">
+          <option value="20"></option>
+          <option value="30"></option>
+          <option value="40"></option>
+          <option value="50"></option>
+          <option value="60"></option>
+        </datalist>
+        <div id="samplesBatch" class="samples-batch" hidden>
+          <span id="samplesBatchCount">已选 0</span>
+          <span id="samplesBatchTags" class="samples-batch-tags">
+            <label>跟高<select id="batchH"></select></label>
+            <label>透明<select id="batchT"></select></label>
+            <label>鞋型<select id="batchB"></select></label>
+            <label>鱼嘴<select id="batchFish"></select></label>
+            <label>木履<select id="batchG"></select></label>
+            <label>人工标签<select id="batchHard"></select></label>
+            <label>人工画框<select id="batchDet"></select></label>
+          </span>
+          <span id="samplesBatchNeg" class="samples-batch-neg" hidden>
+            <input id="batchReason" class="samples-reason" placeholder="原因（留空不改）">
+            <label>人工标签<select id="batchNegHard"></select></label>
+          </span>
+          <button id="samplesApply" class="btn ghost small">应用标签</button>
+          <button id="samplesConvert" class="btn primary small">互转</button>
+          <button id="samplesDelete" class="btn red small">删除</button>
+        </div>
+      </div>
+
+      <aside id="samplesDetail" class="samples-detail" hidden>
+        <div class="samples-detail-head">
+          <b id="sdName">—</b>
+          <button id="sdClose" class="btn ghost small">收起</button>
+        </div>
+        <div id="sdRel" class="hint samples-rel"></div>
+        <div class="samples-detail-img"><img id="sdImg" alt="" draggable="false"></div>
+        <div id="sdTags" class="samples-tags">标签：—</div>
+        <div id="sdPosFields" class="samples-detail-fields">
+          <label>跟高<select id="sdH"></select></label>
+          <label>透明<select id="sdT"></select></label>
+          <label>鞋型<select id="sdB"></select></label>
+          <label class="sf-check"><input type="checkbox" id="sdFish">鱼嘴</label>
+          <label class="sf-check"><input type="checkbox" id="sdNonFish">非鱼嘴</label>
+          <label class="sf-check"><input type="checkbox" id="sdG">木履</label>
+          <label class="sf-check"><input type="checkbox" id="sdHard">人工标签</label>
+          <label class="sf-check"><input type="checkbox" id="sdDet">人工画框</label>
+        </div>
+        <div id="sdNegFields" class="samples-detail-fields" hidden>
+          <label class="sf-check"><input type="checkbox" id="sdNegHard">人工标签</label>
+          <label class="samples-detail-reason">原因<input id="sdReason" class="path" placeholder="负样本原因"></label>
+        </div>
+        <div class="samples-detail-actions">
+          <button id="sdSave" class="btn primary small">保存修改</button>
+          <button id="sdConvert" class="btn ghost small">互转</button>
+          <button id="sdDelete" class="btn red small">删除</button>
+        </div>
+      </aside>
+    </div>
+  </div>
+</section>
+
+<div id="samplesViewer" class="samples-viewer" hidden>
+  <div class="samples-viewer-bar">
+    <b>图片预览</b>
+    <span id="svName" class="hint grow"></span>
+    <span id="svZoomInfo" class="hint">100%</span>
+    <button id="svZoomOut" class="btn ghost small">−</button>
+    <button id="svZoomIn" class="btn ghost small">＋</button>
+    <button id="svReset" class="btn ghost small">重置</button>
+    <button id="svClose" class="btn ghost small">关闭</button>
+  </div>
+  <div id="svStage" class="samples-viewer-stage"><img id="svImg" alt="" draggable="false"></div>
+</div>
+
+<div id="confirmModal" class="settings-modal confirm-modal" hidden>
+  <div class="settings-bg" id="confirmBg"></div>
+  <div id="confirmPanel" class="settings-panel confirm-panel" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="confirm-head">
+      <div id="confirmIcon" class="confirm-icon info">i</div>
+      <div class="confirm-head-text">
+        <h2 id="confirmTitle">确认操作</h2>
+        <div id="confirmSub" class="confirm-sub" hidden></div>
+      </div>
+    </div>
+    <div id="confirmBody" class="confirm-body"></div>
+    <div class="settings-actions confirm-actions">
+      <button id="confirmCancel" class="btn ghost" type="button">取消</button>
+      <button id="confirmOk" class="btn primary" type="button">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="dupModal" class="settings-modal dup-modal" hidden>
+  <div class="settings-bg" id="dupBg"></div>
+  <div class="settings-panel dup-panel" role="dialog" aria-modal="true" aria-labelledby="dupTitle">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2 id="dupTitle">重复 / 相似照片筛查</h2>
+        <span id="dupStatusText" class="hint">点击「开始全量检索」扫描全部正负样本（支持缓存加速）</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="dupScanBtn" class="btn primary small" type="button">开始全量检索</button>
+      <button id="dupCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+
+    <div id="dupProgressWrap" class="dup-progress-wrap" hidden>
+      <div class="dup-progress-bar"><div id="dupProgressFill" class="dup-progress-fill"></div></div>
+      <span id="dupProgressText" class="hint">准备扫描…</span>
+    </div>
+
+    <div id="dupControls" class="dup-controls" hidden>
+      <div class="dup-sim-row">
+        <span class="dup-label">相似度阈值</span>
+        <button class="btn ghost small dup-sim-btn active" type="button" data-sim="85">≥ 85%</button>
+        <button class="btn ghost small dup-sim-btn" type="button" data-sim="90">≥ 90%</button>
+        <button class="btn ghost small dup-sim-btn" type="button" data-sim="95">≥ 95%</button>
+        <button class="btn ghost small dup-sim-btn" type="button" data-sim="100">100% 完全相同</button>
+        <label class="dup-custom-sim">自定义
+          <input id="dupCustomSim" type="number" min="85" max="100" step="1" value="85">
+          <span>%</span>
+        </label>
+        <button id="dupApplySim" class="btn ghost small" type="button">应用</button>
+      </div>
+      <div class="dup-tab-row">
+        <button id="dupTabWithin" class="btn ghost small active" type="button">同目录相似/重复 <span id="dupWithinCount" class="dup-badge">0</span></button>
+        <button id="dupTabCross" class="btn ghost small dup-tab-cross" type="button">正负样本同时存在 <span id="dupCrossCount" class="dup-badge warn">0</span></button>
+        <button id="dupTabIgnored" class="btn ghost small dup-tab-ignored" type="button">已屏蔽对比 <span id="dupIgnoredCount" class="dup-badge">0</span></button>
+        <span id="dupWithinSub" class="dup-within-sub">
+          <button class="btn ghost small dup-sub-btn active" type="button" data-sub="all">全部</button>
+          <button class="btn ghost small dup-sub-btn" type="button" data-sub="pos">仅正样本 <span id="dupWithinPosN">0</span></button>
+          <button class="btn ghost small dup-sub-btn" type="button" data-sub="neg">仅负样本 <span id="dupWithinNegN">0</span></button>
+        </span>
+        <div class="spacer"></div>
+        <button id="dupClearIgnored" class="btn ghost small" type="button" hidden>清空全部屏蔽</button>
+        <button id="dupBatchDel" class="btn red small" type="button" hidden>删除所选</button>
+        <span id="dupSummary" class="hint"></span>
+      </div>
+    </div>
+
+    <div id="dupBody" class="dup-body">
+      <div id="dupEmpty" class="dup-empty">尚未执行检索，点击右上角「开始全量检索」扫描全量正样本与负样本。</div>
+      <div id="dupList" class="dup-list" hidden></div>
+    </div>
+
+    <div id="dupPager" class="folder-pager dup-pager" hidden>
+      <button id="dupPrev" class="btn ghost small" type="button">上一页</button>
+      <span id="dupPageInfo" class="hint">第 1/1 页</span>
+      <button id="dupNext" class="btn ghost small" type="button">下一页</button>
+    </div>
+  </div>
+</div>
+
+<div id="healthModal" class="settings-modal health-modal" hidden>
+  <div class="settings-bg" id="healthBg"></div>
+  <div class="settings-panel health-panel" role="dialog" aria-modal="true" aria-labelledby="healthTitle">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2 id="healthTitle">数据健康检查（只读）</h2>
+        <span id="healthStatusText" class="hint">只读扫描正负样本清单、图像、标注框、标签、关联与验证集重叠</span>
+      </div>
+      <div class="spacer"></div>
+      <select id="healthModeSel" class="path hc-select" title="选择验证集内容重叠查重级别">
+        <option value="tiered">分级快检（推荐：大小→首尾→全量）</option>
+        <option value="full">全量哈希（全库 SHA-256）</option>
+      </select>
+      <button id="healthStartBtn" class="btn primary small" type="button">开始检查</button>
+      <button id="healthCancelBtn" class="btn red small" type="button" hidden>停止检查</button>
+      <button id="healthExportJson" class="btn ghost small" type="button" disabled>导出 JSON</button>
+      <button id="healthExportCsv" class="btn ghost small" type="button" disabled>导出 CSV</button>
+      <button id="healthCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+
+    <div id="healthProgressWrap" class="dup-progress-wrap" hidden>
+      <div class="dup-progress-bar"><div id="healthProgressFill" class="dup-progress-fill"></div></div>
+      <span id="healthProgressText" class="hint">准备检查…</span>
+    </div>
+
+    <div id="healthSummary" class="hc-summary" hidden></div>
+
+    <div id="healthControls" class="hc-controls" hidden>
+      <div id="healthSevTabs" class="hc-sev-tabs">
+        <button class="btn ghost small hc-sev-btn active" data-sev="all" type="button">全部</button>
+        <button class="btn ghost small hc-sev-btn" data-sev="error" type="button">仅错误</button>
+        <button class="btn ghost small hc-sev-btn" data-sev="warn" type="button">仅警告</button>
+      </div>
+      <select id="healthTypeSel" class="path hc-select">
+        <option value="">全部异常类型</option>
+        <option value="missing_image">缺图</option>
+        <option value="corrupt_image">坏图</option>
+        <option value="box_non_finite">非有限框 (NaN/Inf)</option>
+        <option value="box_degenerate">退化框</option>
+        <option value="box_out_of_bounds">越界框</option>
+        <option value="invalid_label">非法标签</option>
+        <option value="linked_pos_orphan">linked_pos 孤儿</option>
+        <option value="linked_pos_duplicate">linked_pos 重复关联</option>
+        <option value="val_path_overlap">验证集同路径重叠</option>
+        <option value="val_content_overlap">验证集同图内容重叠</option>
+        <option value="val_missing_entry">验证集缺失条目</option>
+      </select>
+      <select id="healthKindSel" class="path hc-select">
+        <option value="all">全部来源</option>
+        <option value="pos">正样本</option>
+        <option value="neg">负样本</option>
+        <option value="val">验证集</option>
+      </select>
+      <input id="healthSearch" class="path hc-search" placeholder="搜索文件名 / 路径 / 异常描述" spellcheck="false">
+    </div>
+
+    <div class="hc-body">
+      <div id="healthEmpty" class="dup-empty">尚未执行检查。</div>
+      <div id="healthList" class="hc-list" hidden></div>
+    </div>
+
+    <div id="healthPager" class="folder-pager dup-pager" hidden>
+      <button id="healthPrev" class="btn ghost small" type="button">上一页</button>
+      <span id="healthPageInfo" class="hint">第 1/1 页</span>
+      <button id="healthNext" class="btn ghost small" type="button">下一页</button>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 2：样本回收站弹窗 -->
+<div id="trashModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="trashBg"></div>
+  <div class="settings-panel dup-panel">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2>样本回收站与事务恢复</h2>
+        <span id="trashSummary" class="hint">加载中…</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="trashRefreshBtn" class="btn ghost small" type="button">刷新</button>
+      <button id="trashPurgeBtn" class="btn ghost small" type="button">清理已过期</button>
+      <button id="trashCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+    <div id="trashConflictBox" class="ux-conflict-box" hidden></div>
+    <div class="hc-body">
+      <div id="trashEmpty" class="dup-empty">当前回收站为空。</div>
+      <div id="trashList" class="hc-list" hidden></div>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 3：实验追溯与模型发布历史弹窗 -->
+<div id="expModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="expBg"></div>
+  <div class="settings-panel dup-panel">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2>训练实验追溯与模型发布</h2>
+        <span class="hint">绑定数据指纹、验证集版本、底座权重与发布回滚记录（旧记录缺项显示「未知」）</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="expTabExps" class="btn ghost small active" type="button">实验记录</button>
+      <button id="expTabRels" class="btn ghost small" type="button">发布历史与回滚</button>
+      <select id="expTargetSel" class="path hc-select">
+        <option value="">全部目标</option>
+        <option value="det">检测器</option>
+        <option value="gate">门控</option>
+        <option value="attr">属性</option>
+      </select>
+      <button id="expRefreshBtn" class="btn ghost small" type="button">刷新</button>
+      <button id="expCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+    <div id="expBody" class="hc-body hc-list"></div>
+  </div>
+</div>
+
+<!-- 验证集管理：变更预览与确认弹窗 -->
+<div id="valSplitPreviewModal" class="settings-modal val-preview-modal" hidden>
+  <div class="settings-bg" id="valPreviewBg"></div>
+  <div class="settings-panel dup-panel val-preview-panel" role="dialog" aria-modal="true" aria-labelledby="valPreviewTitle">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2 id="valPreviewTitle">验证集变更预览</h2>
+        <span id="valPreviewSub" class="hint">确认后将自动备份旧切分并生成新版本，且自动排除出训练集</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="valPreviewCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+    <div id="valPreviewBody" class="hc-body val-preview-body"></div>
+    <div class="settings-actions">
+      <button id="valPreviewCancelBtn" class="btn ghost" type="button">取消</button>
+      <button id="valPreviewConfirmBtn" class="btn primary" type="button">确认生成新版本</button>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 4：统一任务中心弹窗 -->
+<div id="taskCenterModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="taskCenterBg"></div>
+  <div class="settings-panel dup-panel">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2>统一任务中心</h2>
+        <span class="hint">自动汇总识别、训练、全量查重与数据健康检查，支持刷新重连与安全停止</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="taskCenterRefreshBtn" class="btn ghost small" type="button">刷新</button>
+      <button id="taskCenterCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+    <div class="hc-body">
+      <div id="taskCenterEmpty" class="dup-empty">当前没有活跃或近期任务。</div>
+      <div id="taskCenterList" class="hc-list" hidden></div>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 4：复核队列弹窗 -->
+<div id="reviewModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="reviewBg"></div>
+  <div class="settings-panel dup-panel">
+    <div class="dup-head">
+      <div class="dup-title-wrap">
+        <h2>待复核队列（只读筛选）</h2>
+        <span class="hint">筛选打标台低置信项，以及正样本中的纯冲突标签与全空（全部子属性未标）样本</span>
+      </div>
+      <div class="spacer"></div>
+      <button id="reviewCloseBtn" class="btn ghost small" type="button">关闭</button>
+    </div>
+    <div id="reviewTabs" class="hc-controls">
+      <button class="btn ghost small active" data-bucket="low_conf" type="button">低置信（0）</button>
+      <button class="btn ghost small" data-bucket="conflict" type="button">纯冲突（0）</button>
+      <button class="btn ghost small" data-bucket="missing_label" type="button">全空（0）</button>
+    </div>
+    <div class="hc-body">
+      <div id="reviewEmpty" class="dup-empty">该分类下暂无待复核条目。</div>
+      <div id="reviewList" class="hc-list" hidden></div>
+    </div>
+    <div id="reviewPager" class="folder-pager dup-pager" hidden>
+      <button id="reviewPrev" class="btn ghost small" type="button">上一页</button>
+      <span id="reviewPageInfo" class="hint">第 1/1 页</span>
+      <button id="reviewNext" class="btn ghost small" type="button">下一页</button>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 4：快捷键说明弹窗 -->
+<div id="shortcutsModal" class="settings-modal" hidden>
+  <div class="settings-bg" id="shortcutsBg"></div>
+  <div class="settings-panel">
+    <h2>快捷键说明</h2>
+    <div class="ux-shortcuts">
+      <div><kbd>?</kbd> 打开 / 关闭快捷键说明</div>
+      <div><kbd>Esc</kbd> 关闭当前弹窗或画框编辑器</div>
+      <div><kbd>A</kbd> / <kbd>D</kbd> 或 <kbd>←</kbd> / <kbd>→</kbd> 画框编辑器中切换上一张 / 下一张样本</div>
+      <div><kbd>Delete</kbd> / <kbd>Backspace</kbd> 删除当前选中的正框或亮品红负框</div>
+      <div><kbd>Ctrl</kbd> + <kbd>Z</kbd> 撤销画框编辑中的上一步操作</div>
+      <div><kbd>Ctrl</kbd> + <kbd>Y</kbd>（或 <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>Z</kbd>）恢复画框编辑中已撤销的操作</div>
+      <div><kbd>Shift</kbd> + 拖拽 在画框编辑器中绘制单人裁剪框</div>
+      <div><kbd>右键点击框</kbd> 在正框（绿）与负框（亮品红）之间一键互转</div>
+      <div><kbd>Enter</kbd> 确认当前深色确认弹窗</div>
+    </div>
+    <div class="settings-actions">
+      <button id="shortcutsCloseBtn" class="btn primary" type="button">知道了</button>
+    </div>
+  </div>
+</div>
+
+<!-- Batch 4：首次引导轻量卡片 -->
+<div id="onboardingModal" class="settings-modal" hidden>
+  <div class="settings-bg"></div>
+  <div class="settings-panel">
+    <h2 id="onboardTitle">欢迎使用 EH 鞋履打标工作台</h2>
+    <p id="onboardBody" class="hint" style="line-height:1.65;margin:10px 0 18px"></p>
+    <div class="settings-actions">
+      <button id="onboardSkipBtn" class="btn ghost" type="button">跳过引导</button>
+      <button id="onboardNextBtn" class="btn primary" type="button">下一步</button>
+    </div>
+  </div>
+</div>
+
+<script src="/static/app.js?v=2026122517"></script>
+<script src="/static/studio.js?v=2026122602"></script>
+<script src="/static/samples.js?v=2026122514"></script>
+<script src="/static/logs.js?v=2026122505"></script>
+<script src="/static/health.js?v=2026122506"></script>
+<script src="/static/trash.js?v=2026122505"></script>
+<script src="/static/experiments.js?v=2026122506"></script>
+<script src="/static/ux_center.js?v=2026122512"></script>
+</body>
+</html>
