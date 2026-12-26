@@ -2,7 +2,7 @@
 /.screenshots/
 /.venv/
 /runtime/
-/models/
+/models/*
 /正样本/
 /负样本/
 /图包/
@@ -47,3 +47,8 @@ __pycache__/
 *.rar
 *.7z
 ~$*
+
+!/models/active_models.json
+!/models/shoe_det_v7.pt
+!/models/ns_cnn_v17.pt
+!/models/attr_cnn_v15.pt

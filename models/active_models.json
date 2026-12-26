@@ -1,0 +1,5 @@
+{
+ "det": "shoe_det_v7.pt",
+ "gate": "ns_cnn_v17.pt",
+ "attr": "attr_cnn_v15.pt"
+}
