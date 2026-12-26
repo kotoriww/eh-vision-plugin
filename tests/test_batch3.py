@@ -11,7 +11,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WEBAPP = ROOT / "webapp"
-SCAN3 = ROOT / "训练工作区" / "scan3"
+SCAN3 = ROOT / "scan3"
 for p in (str(ROOT), str(WEBAPP), str(SCAN3)):
     if p not in sys.path:
         sys.path.insert(0, p)

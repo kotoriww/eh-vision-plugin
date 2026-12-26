@@ -8,7 +8,9 @@ import json
 import re
 from pathlib import Path
 
-MODELS = Path(r"H:\EH视觉识别插件\models")
+from project_paths import ROOT, WORK
+
+MODELS = ROOT / "models"
 FAMILIES = {
     "shoe_det": re.compile(r"^shoe_det_v\d+.*\.pt$"),
     "ns_cnn": re.compile(r"^ns_cnn_v\d+.*\.pt$"),
@@ -17,8 +19,8 @@ FAMILIES = {
 KEEP = 3
 
 
-EVAL_DIR = Path(r"H:\EH视觉识别插件\训练工作区\scan3\studio_output\eval")
-BACKUP_MODELS_DIR = Path(r"H:\EH视觉识别插件\训练工作区\scan3\studio_output\models")
+EVAL_DIR = WORK / "studio_output" / "eval"
+BACKUP_MODELS_DIR = WORK / "studio_output" / "models"
 
 
 def active_names():

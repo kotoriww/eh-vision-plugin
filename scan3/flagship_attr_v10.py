@@ -34,10 +34,9 @@ from pipeline_v2 import crop_det
 from roi_utils import letterbox
 
 ROOT = ct.ROOT
-SCAN3 = Path(__file__).resolve().parent
 POS = ROOT / "正样本"
 MODELS = ROOT / "models"
-WORK = SCAN3 / "studio_cache" / "flagship"
+WORK = ct.WORK / "studio_cache" / "flagship"
 SPLIT_F = WORK / "flagship_split.json"
 ATTR_DIR = WORK / "attr_v10"
 SIZE_A = 384

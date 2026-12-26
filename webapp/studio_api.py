@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 import classify_to_train1 as ct
 import pos_manifest as pm
+from project_paths import LEGACY_WORK
 from experiments_store import (
     ExperimentsStore,
     UNKNOWN,
@@ -1460,7 +1461,7 @@ def _det_run_name(mode="finetune"):
 
 
 def _det_run_dir(ctx, mode="finetune"):
-    return (ctx["scan3"] / "studio_cache" / "flagship" / "det_runs"
+    return (ctx.get("scan3_work", ctx["scan3"]) / "studio_cache" / "flagship" / "det_runs"
             / _det_run_name(mode))
 
 
@@ -1617,11 +1618,12 @@ def _resume_info(ctx, target, mode="finetune"):
     if target == "det":
         run_dir = _det_run_dir(ctx, mode=mode)
         last_pt = run_dir / "weights" / "last.pt"
-        ds_dir = (ctx["scan3"] / "studio_cache" / "flagship"
+        scan3_work = ctx.get("scan3_work", ctx["scan3"])
+        ds_dir = (scan3_work / "studio_cache" / "flagship"
                   / f"det_ds_{_det_run_name(mode)}")
         data_yaml = ds_dir / "data.yaml"
         if not data_yaml.is_file():
-            legacy = (ctx["scan3"] / "studio_cache" / "flagship"
+            legacy = (scan3_work / "studio_cache" / "flagship"
                       / "det_v5_finetune" / "data.yaml")
             if legacy.is_file():
                 data_yaml = legacy
@@ -1741,7 +1743,7 @@ def _run_single_step(ctx, target, log_path, eval_json, cfg, release_train=True):
            "--pos", str(_pos_manifest()), "--neg", str(_neg_manifest()),
            "--base", str(ctx["models"] / cfg["base"]),
            "--out", str(out_path), "--eval-json", str(eval_json),
-           "--cache", str(ctx["scan3"] / "studio_cache"),
+           "--cache", str(ctx.get("scan3_work", ctx["scan3"]) / "studio_cache"),
            "--epochs", str(cfg["epochs"]), "--workers", workers]
     if target == "det":
         cmd.extend(["--run-name", _det_run_name(mode)])
@@ -1969,6 +1971,8 @@ def register_studio(app, ctx):
     _EXPORT_POS_FN = ctx.get("export_pos_snapshot")
     _EXPORT_NEG_FN = ctx.get("export_neg_snapshot")
     if _STATE_DB is not None:
+        if ct.WORK != LEGACY_WORK:
+            _STATE_DB.relocate_training_paths(LEGACY_WORK, ct.WORK)
         EXP_STORE = ExperimentsStore(POOL, db=_STATE_DB)
 
     @app.post("/api/studio/upload")

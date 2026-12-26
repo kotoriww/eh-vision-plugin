@@ -17,11 +17,12 @@ import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCAN3 = ROOT / "训练工作区" / "scan3"
+SCAN3 = ROOT / "scan3"
 
-# 训练工作区/scan3 下 WebApp 推理与旗舰训练的完整活跃依赖白名单（绝对保留）
+# scan3 下 WebApp 推理与旗舰训练的完整活跃依赖白名单（绝对保留）
 SCAN3_KEEP_FILES = frozenset({
     "classify_to_train1.py",
+    "project_paths.py",
     "pipeline_v2.py",
     "roi_utils.py",
     "pos_manifest.py",
@@ -107,7 +108,7 @@ def main():
             print(f"  - {d.relative_to(ROOT)}  ({sz:.2f} MB)")
 
     if files_to_del:
-        print("\n[训练工作区/scan3 历史实验文件]")
+        print("\n[scan3 历史实验文件]")
         for f in files_to_del:
             sz = _path_size(f) / 1024
             print(f"  - {f.relative_to(ROOT)}  ({sz:.1f} KB)")

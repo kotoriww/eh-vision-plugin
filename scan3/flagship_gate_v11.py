@@ -36,12 +36,12 @@ from pipeline_v2 import (
 )
 from ultralytics import YOLO
 
-ROOT = Path(r"H:\EH视觉识别插件")
-SCAN3 = Path(__file__).resolve().parent
+from project_paths import ROOT, WORK as SCAN3_WORK
+
 POS = ROOT / "正样本"
 NEG = ROOT / "负样本"
 MODELS = ROOT / "models"
-WORK = SCAN3 / "studio_cache" / "flagship"
+WORK = SCAN3_WORK / "studio_cache" / "flagship"
 SPLIT_F = WORK / "flagship_split.json"
 GATE_DIR = WORK / "gate_v11"
 NORM = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])

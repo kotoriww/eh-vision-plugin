@@ -18,12 +18,12 @@ from pathlib import Path
 import torch
 from ultralytics import YOLO
 
-ROOT = Path(r"H:\EH视觉识别插件")
-SCAN3 = Path(__file__).resolve().parent
+from project_paths import ROOT, WORK as SCAN3_WORK
+
 POS = ROOT / "正样本"
 NEG = ROOT / "负样本"
 MODELS = ROOT / "models"
-WORK = SCAN3 / "studio_cache" / "flagship"
+WORK = SCAN3_WORK / "studio_cache" / "flagship"
 DET_DS = WORK / "det"
 SPLIT_F = WORK / "flagship_split.json"
 SEED = 31

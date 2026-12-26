@@ -12,9 +12,16 @@
 /webapp/settings.json
 /webapp/drafts.json
 /webapp/history*.json
-/训练工作区/scan3/runs/
-/训练工作区/scan3/studio_cache/
-/训练工作区/scan3/studio_output/
+/不提交git/
+/训练工作区/
+/scan3/runs/
+/scan3/studio_cache/
+/scan3/studio_output/
+/scan3/test_extract/
+/scan3/train3_state.json
+/scan3/train3_report.json
+/scan3/prefilter_skipped.json
+/scan3/predictions_pure.json
 
 __pycache__/
 *.py[cod]

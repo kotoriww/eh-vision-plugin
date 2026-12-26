@@ -51,7 +51,7 @@ Windows 环境下双击脚本即可管理服务：
 - **检测器可调退火比例**：两个检测器按钮支持配置退火百分比（默认 `15%`，范围 `0–50%`），自动按 `round(轮次 × 百分比%)` 计算并传入 `--close-mosaic`（`0` 为关闭退火）。
 - **实时日志与指标**：右侧实时查看训练日志，左侧显示样本统计 KPI、逐轮指标与进度条；验证通过的候选模型支持一键热更新（旧权重自动备份）。
 - **训练日志路径**：每次训练会按时间戳独立保存为 `.log` 文件，不会覆盖或清除历史日志：
-  `训练工作区\scan3\studio_output\logs\`
+  `scan3\studio_output\logs\`
 
 ### 4. 统一确认弹窗与界面体验
 - 站内全部确认操作统一使用深色主题弹窗（按 `info / retrain / warn / danger` 区分配色），支持 `Enter` 确认、`Esc` 取消、点击遮罩关闭及参数键值化排版。
@@ -92,12 +92,13 @@ EH视觉识别插件/
 │   └── static/              # 前端页面与脚本（index.html / style.css / app.js / studio.js / samples.js）
 ├── 正样本/                  # 正样本图片与 tags.json / tags.csv
 ├── 负样本/                  # 负样本图片与 tags.json / tags.csv
-└── 训练工作区/
-    └── scan3/
-        ├── classify_to_train1.py
-        └── studio_output/
-            └── logs/        # 历史与实时训练日志（按时间戳保留）
+└── scan3/
+    ├── classify_to_train1.py
+    └── studio_output/
+        └── logs/            # 历史与实时训练日志（按时间戳保留）
 ```
+
+升级现有项目时，如果 `训练工作区/scan3` 仍存在，训练数据暂时继续使用旧路径。等训练结束并停止 Web 服务后，将旧目录中的 `runs`、`studio_cache`、`studio_output` 等运行数据移入根目录的 `scan3`，保留根目录内的新版脚本。删除旧目录后重启服务，SQLite 中的实验、发布与验证集记录会自动关联到新路径。
 
 ## 许可协议
 

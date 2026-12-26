@@ -19,11 +19,10 @@ from torchvision import transforms
 from torchvision.models import resnet18
 
 from roi_utils import foot_crop, letterbox
+from project_paths import ROOT, WORK
 
-SRC = Path(r"H:\EH视觉识别插件\测试识别压缩包1")
-DST = Path(os.environ.get("TRAIN3_DST", r"H:\EH视觉识别插件\训练3"))
-WORK = Path(r"H:\EH视觉识别插件\训练工作区\scan3")
-ROOT = Path(r"H:\EH视觉识别插件")
+SRC = ROOT / "测试识别压缩包1"
+DST = Path(os.environ.get("TRAIN3_DST", ROOT / "训练3"))
 CNN_F = ROOT / "models" / "ns_cnn_v6.pt"
 ATTR_F = ROOT / "models" / "attr_cnn_v4.pt"
 GATE_THR = 0.55

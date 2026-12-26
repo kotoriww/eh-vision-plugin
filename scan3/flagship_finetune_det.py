@@ -17,11 +17,13 @@ import time
 from pathlib import Path
 
 import torch
+import yaml
 from PIL import Image, ImageOps
 from ultralytics import YOLO
 
 import flagship_det_v4 as fd
 from model_cleanup import prune_models
+from project_paths import LEGACY_WORK, SCAN3
 
 EXTS = fd.YOLO_EXTS
 MAX_SIDE = fd.MAX_SIDE
@@ -30,6 +32,21 @@ MAX_SIDE = fd.MAX_SIDE
 def log(*a, **k):
     k.setdefault("flush", True)
     print(*a, **k)
+
+
+def relocate_resume_dataset(data_yaml: Path) -> None:
+    if not data_yaml.is_relative_to(SCAN3):
+        return
+    data = yaml.safe_load(data_yaml.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("path"):
+        return
+    legacy_dataset = LEGACY_WORK / data_yaml.parent.relative_to(SCAN3)
+    if Path(data["path"]) != legacy_dataset:
+        return
+    data.pop("path")
+    tmp = data_yaml.with_suffix(".yaml.tmp")
+    tmp.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    tmp.replace(data_yaml)
 
 
 def load_resized(src, with_dims=False):
@@ -350,6 +367,7 @@ def main():
             raise SystemExit(f"断点续训失败：缺少 {last_pt}")
         if not (ds / "data.yaml").exists():
             raise SystemExit(f"断点续训失败：缺少 {ds / 'data.yaml'}")
+        relocate_resume_dataset(ds / "data.yaml")
         pos_cnt = len(list((ds / "images" / "train").glob("p*.jpg")))
         neg_train_copies = len(list((ds / "images" / "train").glob("n*.jpg")))
         neg_val = list((ds / "images" / "val").glob("n*.jpg"))
@@ -474,8 +492,8 @@ def main():
             return
 
         (ds / "data.yaml").write_text(
-            f"path: {ds.as_posix()}\ntrain: images/train\nval: images/val\n"
-            f"nc: 1\nnames: ['shoe']\n", encoding="utf-8")
+            "train: images/train\nval: images/val\nnc: 1\nnames: ['shoe']\n",
+            encoding="utf-8")
 
     def det_val(weights):
         m = YOLO(str(weights)).val(data=str(ds / "data.yaml"),
@@ -536,7 +554,7 @@ def main():
                     if args.close_mosaic < 0 else args.close_mosaic)
     if args.resume:
         model = YOLO(str(last_pt))
-        model.train(resume=True)
+        model.train(resume=True, data=str(ds / "data.yaml"), save_dir=str(run_dir))
     else:
         model = YOLO(str(base))
         model.train(

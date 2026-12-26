@@ -900,6 +900,29 @@ class StateDB:
             self.mark_migrated(mkey, str(rel_file), count, conn=conn)
             return count
 
+    def relocate_training_paths(self, old_work: Path, new_work: Path) -> None:
+        """训练目录移动后，把实验、发布和验证集记录归到新路径。"""
+        old_pool = norm_path_key(old_work / "studio_output")
+        new_pool = norm_path_key(new_work / "studio_output")
+        split_rel = Path("studio_cache") / "flagship" / "flagship_split.json"
+        old_split = norm_path_key(old_work / split_rel)
+        new_split = norm_path_key(new_work / split_rel)
+        if old_pool == new_pool:
+            return
+        with self.transaction() as conn:
+            conn.execute("UPDATE experiments SET pool_key = ? WHERE pool_key = ?", (new_pool, old_pool))
+            conn.execute("UPDATE releases SET pool_key = ? WHERE pool_key = ?", (new_pool, old_pool))
+            moved = conn.execute(
+                "UPDATE val_splits SET split_key = ? WHERE split_key = ? "
+                "AND NOT EXISTS (SELECT 1 FROM val_splits WHERE split_key = ?)",
+                (new_split, old_split, new_split),
+            )
+            if moved.rowcount:
+                conn.execute(
+                    "UPDATE val_split_history SET split_key = ? WHERE split_key = ?",
+                    (new_split, old_split),
+                )
+
     def upsert_experiment(self, pool_key: str, rec: dict) -> None:
         with self.transaction() as conn:
             conn.execute(

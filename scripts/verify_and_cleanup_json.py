@@ -72,8 +72,11 @@ def main():
         st_data = db.load_settings()
         pos_root = Path(st_data.get("pos_root") or (ROOT / "正样本"))
         neg_root = Path(st_data.get("neg_root") or (ROOT / "负样本"))
-        pool_dir = ROOT / "训练工作区" / "scan3" / "studio_output"
-        split_f = ROOT / "训练工作区" / "scan3" / "studio_cache" / "flagship" / "flagship_split.json"
+        scan3 = ROOT / "scan3"
+        legacy_scan3 = ROOT / "训练工作区" / "scan3"
+        work = legacy_scan3 if legacy_scan3.is_dir() else scan3
+        pool_dir = work / "studio_output"
+        split_f = work / "studio_cache" / "flagship" / "flagship_split.json"
 
         if args.migrate_missing:
             db.migrate_settings_json(settings_f)

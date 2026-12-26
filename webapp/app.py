@@ -36,8 +36,8 @@ import faulthandler  # noqa: E402
 
 faulthandler.enable()
 
-ROOT = Path(r"H:\EH视觉识别插件")
-SCAN3 = ROOT / "训练工作区" / "scan3"
+ROOT = Path(__file__).resolve().parents[1]
+SCAN3 = ROOT / "scan3"
 sys.path.insert(0, str(SCAN3))
 
 import classify_to_train1 as ct  # noqa: E402
@@ -5039,6 +5039,7 @@ STUDIO_CTX = {
     "root": ROOT,
     "webapp": WEBAPP,
     "scan3": SCAN3,
+    "scan3_work": ct.WORK,
     "models": _models,
     "state_db": STATE_DB,
     "pos_root": lambda: POS_ROOT,

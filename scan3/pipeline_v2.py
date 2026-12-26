@@ -14,8 +14,8 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 
-ROOT = Path(r"H:\EH视觉识别插件")
-SCAN3 = ROOT / "训练工作区" / "scan3"
+from project_paths import ROOT, SCAN3
+
 if str(SCAN3) not in sys.path:
     sys.path.insert(0, str(SCAN3))
 
