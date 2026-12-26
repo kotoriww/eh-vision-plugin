@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import sys
 import tempfile
@@ -306,12 +307,62 @@ def test_resume_early_stop_preserves_binding_and_updated_ckpt_rebinds():
                 assert studio_api._read_ckpt_binding(ctx, target, mode="finetune") == exp_resume_ok["exp_id"]
 
 
+def test_code_version_without_git_command():
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(
+        es.subprocess, "run", side_effect=FileNotFoundError
+    ):
+        root = Path(td)
+        assert es.detect_code_version(root)["commit"] == es.UNKNOWN
+        git_dir = root / ".git"
+        branch = git_dir / "refs" / "heads" / "main"
+        branch.parent.mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        assert es.detect_code_version(root)["commit"] == es.UNKNOWN
+        sha = "abcdef0123456789" * 2 + "abcdef01"
+        branch.write_text(sha + "\n", encoding="ascii")
+        assert es.detect_code_version(root) == {"commit": sha[:12], "dirty": None}
+        branch.unlink()
+        (git_dir / "packed-refs").write_text(f"{sha} refs/heads/main\n", encoding="ascii")
+        assert es.detect_code_version(root)["commit"] == sha[:12]
+
+        worktree = root / "worktree"
+        worktree.mkdir()
+        metadata = git_dir / "worktrees" / "worktree"
+        metadata.mkdir(parents=True)
+        (worktree / ".git").write_text(f"gitdir: {metadata.as_posix()}\n", encoding="utf-8")
+        (metadata / "commondir").write_text("../..\n", encoding="ascii")
+        (metadata / "HEAD").write_text("ref: refs/heads/main\n", encoding="ascii")
+        assert es.detect_code_version(worktree)["commit"] == sha[:12]
+        (metadata / "HEAD").write_text(sha + "\n", encoding="ascii")
+        assert es.detect_code_version(worktree)["commit"] == sha[:12]
+
+
+def test_experiment_list_reads_gate_result_from_stored_report():
+    with tempfile.TemporaryDirectory() as td, closing(es.StateDB(Path(td) / "test.db")) as db:
+        store = es.ExperimentsStore(Path(td), db=db)
+        cases = [
+            ({"validated": True}, True),
+            ({"validated": False, "passed": True}, False),
+            ({"passed": True}, True),
+            ({"passed": False}, False),
+            ({"validated": "unknown"}, None),
+            (None, None),
+        ]
+        for idx, (report, _) in enumerate(cases):
+            db.upsert_experiment(store.pool_key, {"exp_id": str(idx), "eval_report": report})
+        listed = {row["exp_id"]: row["passed"] for row in store.list_experiments()}
+        for idx, (_, expected) in enumerate(cases):
+            assert listed[str(idx)] is expected
+
+
 def main():
     tests = [
         test_release_verification_and_legacy_report_display,
         test_resume_explicit_binding_and_hyperparam_data_checks,
         test_ckpt_binding_verifies_actual_file_and_handles_early_stop,
         test_resume_early_stop_preserves_binding_and_updated_ckpt_rebinds,
+        test_code_version_without_git_command,
+        test_experiment_list_reads_gate_result_from_stored_report,
     ]
     for fn in tests:
         fn()

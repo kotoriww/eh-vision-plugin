@@ -202,29 +202,72 @@ def compute_split_fingerprint(split_file: Path) -> Dict[str, Any]:
     }
 
 
+def _git_head_from_files(dot_git: Path) -> str:
+    git_dir = dot_git
+    if dot_git.is_file():
+        pointer = dot_git.read_text(encoding="utf-8").strip()
+        if not pointer.startswith("gitdir: "):
+            return UNKNOWN
+        git_dir = dot_git.parent / pointer.removeprefix("gitdir: ")
+    head = (git_dir / "HEAD").read_text(encoding="ascii").strip()
+    if head.startswith("ref: "):
+        ref = head.removeprefix("ref: ")
+        if not ref.startswith("refs/") or ".." in Path(ref).parts or "\\" in ref or ":" in ref:
+            return UNKNOWN
+        common_file = git_dir / "commondir"
+        common_dir = git_dir / common_file.read_text(encoding="utf-8").strip() if common_file.is_file() else git_dir
+        head = ""
+        for folder in dict.fromkeys((git_dir, common_dir)):
+            loose_ref = folder / ref
+            if loose_ref.is_file():
+                head = loose_ref.read_text(encoding="ascii").strip()
+                break
+            packed_refs = folder / "packed-refs"
+            if packed_refs.is_file():
+                for row in packed_refs.read_text(encoding="utf-8").splitlines():
+                    if not row or row.startswith(("#", "^")):
+                        continue
+                    oid, _, packed_ref = row.partition(" ")
+                    if packed_ref == ref:
+                        head = oid
+                        break
+                if head:
+                    break
+    if len(head) in (40, 64) and all(c in "0123456789abcdef" for c in head):
+        return head[:12]
+    return UNKNOWN
+
+
 def detect_code_version(root_dir: Path) -> Dict[str, Any]:
-    """检测 Git 提交版本；非 Git 仓库或无 git 命令时显式返回「未知」。"""
+    """记录训练起点的提交号，Git 命令不可用时读取本地引用。"""
     r = Path(root_dir)
-    if not (r / ".git").exists():
+    dot_git = r / ".git"
+    if not dot_git.exists():
         return {"commit": UNKNOWN, "dirty": None}
+    commit = UNKNOWN
     try:
         c = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "--short=12", "HEAD"],
             cwd=str(r), capture_output=True, text=True, timeout=3,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if c.returncode != 0 or not c.stdout.strip():
-            return {"commit": UNKNOWN, "dirty": None}
-        commit = c.stdout.strip()
-        s = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(r), capture_output=True, text=True, timeout=3,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        dirty = bool(s.stdout.strip()) if s.returncode == 0 else None
-        return {"commit": commit, "dirty": dirty}
-    except Exception:
-        return {"commit": UNKNOWN, "dirty": None}
+        if c.returncode == 0 and c.stdout.strip():
+            commit = c.stdout.strip()
+            s = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=str(r), capture_output=True, text=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            dirty = bool(s.stdout.strip()) if s.returncode == 0 else None
+            return {"commit": commit, "dirty": dirty}
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        pass
+    if commit == UNKNOWN:
+        try:
+            commit = _git_head_from_files(dot_git)
+        except (OSError, UnicodeError, ValueError):
+            pass
+    return {"commit": commit, "dirty": None}
 
 
 def check_model_compatibility(target: str, model_path: Path) -> Tuple[bool, str]:
@@ -373,7 +416,15 @@ class ExperimentsStore:
         dfp = rec.get("data_fingerprint") or {}
         base = rec.get("base_model") or {}
         cv = rec.get("code_version") or {}
-        ev = rec.get("eval_report") or {}
+        ev = rec.get("eval_report")
+        passed = None
+        if isinstance(ev, dict):
+            validated = ev.get("validated")
+            legacy_passed = ev.get("passed")
+            if isinstance(validated, bool):
+                passed = validated
+            elif isinstance(legacy_passed, bool):
+                passed = legacy_passed
         return {
             "exp_id": rec.get("exp_id") or UNKNOWN,
             "created_ts": float(rec.get("created_ts") or 0),
@@ -390,7 +441,7 @@ class ExperimentsStore:
             "code_commit": cv.get("commit") or UNKNOWN,
             "candidate_name": cand.get("name") or UNKNOWN,
             "candidate_sha256": (cand.get("sha256") or UNKNOWN)[:12] if cand.get("sha256") not in (None, "", UNKNOWN) else UNKNOWN,
-            "passed": ev.get("passed") if isinstance(ev, dict) and "passed" in ev else None,
+            "passed": passed,
             "log_name": rec.get("log_name") or UNKNOWN,
         }
 
