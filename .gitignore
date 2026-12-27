@@ -13,6 +13,7 @@
 /webapp/drafts.json
 /webapp/history*.json
 /不提交git/
+/重命名去前缀.bat
 /训练工作区/
 /scan3/runs/
 /scan3/studio_cache/
