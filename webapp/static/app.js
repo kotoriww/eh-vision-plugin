@@ -194,6 +194,7 @@ const state = {
   rate: 0, rateAt: 0, rateProcessed: 0,
   movedPos: 0, movedNeg: 0, lastBatch: [],
   filter: "",
+  searchMatches: null,
   flat: false,
   tagFilter: { q: "", h: "", t: "", b: "", g: false, fish: "", hard: false, det: false, boxes: "" },
   folders: [], folderPath: "",
@@ -534,8 +535,6 @@ function applySplitIgnored(st, adjustCounts = true) {
   st.chk.disabled = true;
   st.el.classList.remove("selected");
   st.el.classList.add("ignored");
-  st.justSplit = true;
-  st.splitFilterSig = currentFilterSig();
   st.hSel.disabled = true;
   st.tSel.disabled = true;
   st.cDisabled(true);
@@ -574,6 +573,7 @@ function removeCard(id) {
   state.selected.delete(id);
   st.el.remove();
   state.cards.delete(id);
+  state.searchMatches?.delete(id);
   renumberCards();
   updateCounts();
   scheduleFolderRefresh();
@@ -1548,7 +1548,6 @@ function bulkConvertBoxes(targetKind) {
     toast(targetKind === "pos" ? "所选图片没有可转换的负框" : "所选图片没有可转换的正框", true);
     return;
   }
-  if (isAnyFilterActive()) applyFilterVisibility();
   syncHistory();
   toast(`已将 ${cardCnt} 张图片的 ${boxCnt} 个框转为${targetKind === "pos" ? "正框" : "负框"}`);
 }
@@ -1864,18 +1863,7 @@ function confPct(st) {
   return Math.floor(Number((st.data && st.data.conf) || 0) * 100);
 }
 
-function currentFilterSig() {
-  return JSON.stringify({ f: state.filter || "", tf: state.tagFilter || {} });
-}
-
-function isSplitPinned(st, mode = state.filter) {
-  if (!st || !st.justSplit) return false;
-  if (mode !== state.filter) return false;
-  return !st.splitFilterSig || st.splitFilterSig === currentFilterSig();
-}
-
 function cardMatchesFilter(st, mode = state.filter) {
-  if (mode && isSplitPinned(st, mode)) return true;
   if (mode === "todo") return !st.moved;
   // 需人工识别：跟高待复核 / 属性置信度不足 / 无法准确识别
   if (mode === "review") {
@@ -1930,7 +1918,6 @@ function effectiveCardAttrs(st) {
 function cardMatchesTagFilter(st) {
   const f = state.tagFilter || {};
   if (!hasActiveTagFilter()) return true;
-  if (isSplitPinned(st)) return true;
   if (f.q) {
     const q = f.q.toLowerCase();
     const hay = `${st.data.name || ""} ${st.data.dir || ""} ${st.data.rel || ""} ${st.data.group || ""}`.toLowerCase();
@@ -1971,6 +1958,10 @@ function cardMatchesTagFilter(st) {
 
 function cardMatchesAllFilters(st) {
   return cardMatchesFilter(st) && cardMatchesTagFilter(st);
+}
+
+function inTagSearchResults(st) {
+  return !state.searchMatches || state.searchMatches.has(st.data.id);
 }
 
 function renderTagImgPager(totalMatched, pages) {
@@ -2019,14 +2010,21 @@ function renderTagImgPager(totalMatched, pages) {
 function applyFilterVisibility(resetPage = false) {
   if (resetPage) tagImgPage = 1;
   const matched = [];
-  for (const st of state.cards.values()) {
-    if (cardMatchesAllFilters(st) && folderMatch(st)) matched.push(st);
+  for (const card of $("grid").children) {
+    const st = state.cards.get(card.dataset.id);
+    if (st && folderMatch(st) && inTagSearchResults(st)) matched.push(st);
   }
-  const pages = Math.max(1, Math.ceil(matched.length / tagImgPageSize));
+  const pageStarts = [0];
+  for (let end = tagImgPageSize; end < matched.length; end += tagImgPageSize) {
+    // 原图在页尾时延长当前页，让拆分结果仍紧跟原图。
+    const group = matched[end - 1].data.split_group;
+    while (group && end < matched.length && matched[end].data.split_group === group) end += 1;
+    if (end < matched.length) pageStarts.push(end);
+  }
+  const pages = pageStarts.length;
   if (tagImgPage > pages) tagImgPage = pages;
   if (tagImgPage < 1) tagImgPage = 1;
-  const start = (tagImgPage - 1) * tagImgPageSize;
-  const pageSet = new Set(matched.slice(start, start + tagImgPageSize));
+  const pageSet = new Set(matched.slice(pageStarts[tagImgPage - 1], pageStarts[tagImgPage]));
   for (const st of state.cards.values()) {
     const hide = !pageSet.has(st);
     if (st.el.classList.contains("filtered-out") !== hide) {
@@ -2047,20 +2045,15 @@ function folderBase(rel) {
   return s.slice(s.lastIndexOf("/") + 1);
 }
 
-function folderMatch(st) {
-  // 平铺模式或无子文件夹时显示全部层级
-  if (state.flat || !state.folders.length) return true;
+function folderMatch(st, includeDescendants = false) {
+  if (state.flat) return true;
   const dir = st.data.dir || "";
-  // 在文件夹视图下激活筛选时：根目录搜全部层级，子目录搜当前目录及子目录
-  if (isAnyFilterActive()) {
-    if (!state.folderPath) return true;
-    return dir === state.folderPath || dir.startsWith(state.folderPath + "/");
-  }
-  return dir === state.folderPath;
+  return dir === state.folderPath || (includeDescendants
+    && (!state.folderPath || dir.startsWith(state.folderPath + "/")));
 }
 
-function scopedCards() {
-  return [...state.cards.values()].filter((st) => folderMatch(st));
+function scopedCards(includeDescendants = false) {
+  return [...state.cards.values()].filter((st) => folderMatch(st, includeDescendants));
 }
 
 function setFolders(list) {
@@ -2102,32 +2095,34 @@ function mergeFoldersFromItems(items) {
 
 function computeFolderStats() {
   const stats = new Map();
-  const ensure = (rel) => {
-    if (!stats.has(rel)) stats.set(rel, { total: 0, direct: 0, pos: 0, neg: 0 });
-    return stats.get(rel);
-  };
+  const prefixLength = state.folderPath ? state.folderPath.length + 1 : 0;
+  let directCount = 0;
+  let matchedCount = 0;
   for (const st of state.cards.values()) {
+    if (!folderMatch(st, true) || !inTagSearchResults(st)) continue;
+    matchedCount += 1;
     const dir = st.data.dir || "";
-    if (!dir) continue;
-    const parts = dir.split("/");
-    let acc = "";
-    for (let i = 0; i < parts.length; i++) {
-      acc = i ? `${acc}/${parts[i]}` : parts[i];
-      const c = ensure(acc);
-      c.total += 1;
-      if (st.moved && st.action === "positive") {
-        c.pos += 1;
-        if ((st.negBoxes || []).length > 0) c.neg += 1;
-      } else if (st.moved && st.action === "negative") {
-        c.neg += 1;
-      }
+    if (dir === state.folderPath) {
+      directCount += 1;
+      continue;
     }
-    ensure(dir).direct += 1;
+    // 每张后代图片计入当前目录下的第一级子文件夹。
+    const end = dir.indexOf("/", prefixLength);
+    const rel = end < 0 ? dir : dir.slice(0, end);
+    if (!stats.has(rel)) stats.set(rel, { total: 0, pos: 0, neg: 0 });
+    const count = stats.get(rel);
+    count.total += 1;
+    if (st.moved && st.action === "positive") {
+      count.pos += 1;
+      if ((st.negBoxes || []).length > 0) count.neg += 1;
+    } else if (st.moved && st.action === "negative") {
+      count.neg += 1;
+    }
   }
-  return stats;
+  return { stats, directCount, matchedCount };
 }
 
-function createFolderCard(f, stats) {
+function createFolderCard(f, total, { pos = 0, neg = 0 } = {}) {
   const card = el("div", "folder-card");
   card.dataset.rel = f.rel;
   card.title = `${f.rel}\n双击进入`;
@@ -2151,22 +2146,21 @@ function createFolderCard(f, stats) {
   const name = el("div", "folder-name", f.name);
   name.textContent = f.name;
   name.title = f.name;
-  const total = f.total || stats.total || 0;
   const sub = el("div", "folder-sub", isArchive ? `压缩包 · ${total} 张图片` : `${total} 张图片`);
   meta.append(name, sub);
 
   card.append(iconWrap, meta);
 
-  if (stats.pos || stats.neg) {
+  if (pos || neg) {
     const badges = el("div", "folder-badges");
-    if (stats.pos) {
-      const b = el("span", "folder-badge pos", `正 ${stats.pos}`);
-      b.title = `已移动到正样本 ${stats.pos} 张（含子文件夹）`;
+    if (pos) {
+      const b = el("span", "folder-badge pos", `正 ${pos}`);
+      b.title = `已移动到正样本 ${pos} 张（含子文件夹）`;
       badges.appendChild(b);
     }
-    if (stats.neg) {
-      const b = el("span", "folder-badge neg", `负 ${stats.neg}`);
-      b.title = `已移动到负样本 ${stats.neg} 张（含子文件夹）`;
+    if (neg) {
+      const b = el("span", "folder-badge neg", `负 ${neg}`);
+      b.title = `已移动到负样本 ${neg} 张（含子文件夹）`;
       badges.appendChild(b);
     }
     card.appendChild(badges);
@@ -2247,15 +2241,14 @@ function buildFolderPageNums(cur, total) {
 
 function renderFolderView() {
   const show = state.folders.length > 0 && !state.flat;
-  const filtering = isAnyFilterActive();
   $("folderNav").hidden = !show;
-  $("folderGrid").hidden = !show || filtering;
   const crumbs = $("folderCrumbs");
   const grid = $("folderGrid");
   const pager = $("folderPager");
   if (!show) {
     crumbs.innerHTML = "";
     grid.innerHTML = "";
+    grid.hidden = true;
     if (pager) {
       pager.hidden = true;
       pager.classList.remove("stacked-above");
@@ -2280,27 +2273,32 @@ function renderFolderView() {
   });
   $("folderUp").disabled = !state.folderPath;
 
-  const stats = computeFolderStats();
+  const filtering = state.searchMatches !== null;
+  const { stats, directCount, matchedCount } = computeFolderStats();
   const kids = state.folders.filter(
-    (f) => folderParent(f.rel) === state.folderPath);
+    (f) => folderParent(f.rel) === state.folderPath && (!filtering || stats.has(f.rel)));
   const pages = Math.max(1, Math.ceil(kids.length / tagFolderPageSize));
+  if (tagFolderScrollTarget) {
+    const idx = kids.findIndex((f) => f.rel === tagFolderScrollTarget);
+    if (idx >= 0) tagFolderPage = Math.floor(idx / tagFolderPageSize) + 1;
+  }
   if (tagFolderPage > pages) tagFolderPage = pages;
   if (tagFolderPage < 1) tagFolderPage = 1;
   const start = (tagFolderPage - 1) * tagFolderPageSize;
   const pageKids = kids.slice(start, start + tagFolderPageSize);
 
   grid.innerHTML = "";
-  if (!filtering) {
-    for (const f of pageKids) {
-      grid.appendChild(createFolderCard(f, stats.get(f.rel) || { total: 0, direct: 0, pos: 0, neg: 0 }));
-    }
+  for (const f of pageKids) {
+    const counts = stats.get(f.rel);
+    const total = (!filtering && f.total) || counts?.total || 0;
+    grid.appendChild(createFolderCard(f, total, counts));
   }
-  grid.hidden = filtering || kids.length === 0;
+  grid.hidden = kids.length === 0;
   if (pager) {
-    pager.hidden = filtering || kids.length === 0;
+    pager.hidden = kids.length === 0;
     const imgPager = $("tagImgPager");
     pager.classList.toggle("stacked-above", !pager.hidden && Boolean(imgPager && !imgPager.hidden));
-    if (!filtering && kids.length > 0) {
+    if (kids.length > 0) {
       $("folderPrev").disabled = tagFolderPage <= 1;
       $("folderNext").disabled = tagFolderPage >= pages;
       $("folderPageInfo").textContent = `共 ${kids.length} 个文件夹 · 第 ${tagFolderPage}/${pages} 页`;
@@ -2324,28 +2322,9 @@ function renderFolderView() {
       }
     }
   }
-  const fStat = (!filtering && kids.length) ? ` · ${kids.length} 个子文件夹` : "";
-  const matchCount = filtering
-    ? scopedCards().filter((st) => cardMatchesAllFilters(st)).length
-    : scopedCards().length;
-  $("folderStat").textContent = filtering
-    ? `${state.folderPath || "根目录"} · 筛选匹配 ${matchCount} 张图片`
-    : `${state.folderPath || "根目录"}${fStat} · ${matchCount} 张图片`;
-}
-
-function clearAllFilters() {
-  state.filter = "";
-  state.tagFilter = {
-    q: "", h: "", t: "", b: "", g: false,
-    fish: "", hard: false, det: false, boxes: "", negBoxes: "",
-  };
-  if ($("tagSearch")) $("tagSearch").value = "";
-  for (const id of ["tfH", "tfT", "tfB", "tfFish", "tfBoxes", "tfNegBoxes"]) {
-    if ($(id)) $(id).value = "";
-  }
-  for (const id of ["tfG", "tfHard", "tfDet"]) {
-    if ($(id)) $(id).checked = false;
-  }
+  const fStat = kids.length ? ` · ${kids.length} 个子文件夹` : "";
+  const imageStat = filtering ? `筛选匹配 ${matchedCount} 张图片` : `${directCount} 张图片`;
+  $("folderStat").textContent = `${state.folderPath || "根目录"}${fStat} · ${imageStat}`;
 }
 
 const tagDirBackStack = [];
@@ -2376,20 +2355,11 @@ function goFolder(rel, opts) {
     }
   }
   state.folderPath = next;
-  const kids = state.folders.filter((f) => folderParent(f.rel) === next);
-  if (tagFolderScrollTarget) {
-    const idx = kids.findIndex((f) => f.rel === tagFolderScrollTarget);
-    tagFolderPage = idx >= 0 ? Math.floor(idx / tagFolderPageSize) + 1 : (tagFolderPages.get(next) || 1);
-  } else {
-    tagFolderPage = tagFolderPages.get(next) || 1;
-  }
-  clearSelection();
-  // 切换文件夹（含返回根目录）时清除筛选条件，避免隐藏文件夹视图并平铺全部图片导致卡顿
-  clearAllFilters();
+  tagFolderPage = tagFolderPages.get(next) || 1;
   tagImgPage = 1;
   renderFolderView();
   applyFilterVisibility();
-  updateBulk();
+  clearSelection();
   if (tagFolderScrollTarget) {
     const targetRel = tagFolderScrollTarget;
     tagFolderScrollTarget = "";
@@ -2400,7 +2370,8 @@ function goFolder(rel, opts) {
       return;
     }
   }
-  const grid = $("grid");
+  const folderGrid = $("folderGrid");
+  const grid = folderGrid.hidden ? $("grid") : folderGrid;
   const top = grid.getBoundingClientRect().top + window.scrollY - 120;
   window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
 }
@@ -2418,19 +2389,47 @@ function scheduleFolderRefresh() {
   });
 }
 
-function setFilter(mode) {
-  state.filter = (mode === "all" || state.filter === mode) ? "" : mode;
+function bindSearchEnter(container, search) {
+  container.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || !e.target.matches("input, select")) return;
+    e.preventDefault();
+    search();
+  });
+}
+
+function applyTagFilters() {
+  state.tagFilter = {
+    q: $("tagSearch").value.trim(),
+    h: $("tfH").value,
+    t: $("tfT").value,
+    b: $("tfB").value,
+    g: $("tfG").checked,
+    fish: $("tfFish").value,
+    hard: $("tfHard").checked,
+    det: $("tfDet").checked,
+    boxes: $("tfBoxes").value,
+    negBoxes: $("tfNegBoxes").value,
+  };
+  state.searchMatches = isAnyFilterActive()
+    ? new Set([...state.cards.values()].filter(cardMatchesAllFilters).map((st) => st.data.id))
+    : null;
+  tagFolderPage = 1;
   renderFolderView();
   applyFilterVisibility(true);
   updateBulk();
-  const scope = scopedCards();
+}
+
+function setFilter(mode) {
+  state.filter = (mode === "all" || state.filter === mode) ? "" : mode;
+  applyTagFilters();
+  const scope = scopedCards(true);
   if (!isAnyFilterActive()) {
-    toast(`已显示全部 ${scope.length} 张`);
+    toast(`共 ${scope.length} 张图片`);
     return;
   }
-  const n = scope.filter((st) => cardMatchesAllFilters(st)).length;
+  const n = scope.filter(inTagSearchResults).length;
   const label = state.filter ? FILTER_LABELS[state.filter] : "属性筛选";
-  toast(`筛选：${label}（${n} 张，可用「全选」勾选）`, n === 0);
+  toast(`筛选：${label}（匹配 ${n} 张）`, n === 0);
 }
 
 function updateBulk() {
@@ -2438,13 +2437,7 @@ function updateBulk() {
   const tfBar = $("tagFilterBar");
   const flatBtn = $("tagFlatBtn");
   const scope = scopedCards();
-  // 统计口径与筛选点击后的口径一致：平铺或根目录统计全部层级，子目录统计当前目录及子目录
-  const statsScope = (state.flat || !state.folders.length || !state.folderPath)
-    ? [...state.cards.values()]
-    : [...state.cards.values()].filter((s) => {
-        const dir = s.data.dir || "";
-        return dir === state.folderPath || dir.startsWith(state.folderPath + "/");
-      });
+  const statsScope = scopedCards(true);
   bar.hidden = state.cards.size === 0;
   if (tfBar) tfBar.hidden = state.cards.size === 0;
   if (flatBtn) {
@@ -2481,7 +2474,6 @@ function updateBulk() {
   $("selectSkipBtn").classList.toggle("active", state.filter === "skip");
   $("selectReviewBtn").classList.toggle("active", state.filter === "review");
   $("filterAllBtn").classList.toggle("active", !state.filter);
-  if (isAnyFilterActive()) applyFilterVisibility();
   const visible = selectable.filter((s) => !s.el.classList.contains("filtered-out"));
   $("selectAll").checked = visible.length > 0
     && visible.every((s) => state.selected.has(s.data.id));
@@ -2539,19 +2531,18 @@ function renumberCards() {
 function insertItemsAfter(afterId, items) {
   if (!items.length) return;
   const anchor = state.cards.get(afterId);
-  const anchorDir = anchor && anchor.data ? (anchor.data.dir || "") : "";
-  const normalized = items.map((r) => (
-    r && !r.dir && anchorDir ? Object.assign({}, r, { dir: anchorDir }) : r
-  ));
+  const group = anchor ? (anchor.data.split_group || afterId) : null;
+  if (anchor) anchor.data.split_group = group;
+  const normalized = anchor ? items.map((r) => ({
+    ...r,
+    dir: anchor.data.dir || "",
+    split_group: group,
+  })) : items;
   mergeFoldersFromItems(normalized);
   const frag = document.createDocumentFragment();
   normalized.forEach((r) => {
     const card = createCard(r, 0);
-    const st = state.cards.get(r.id);
-    if (st) {
-      st.justSplit = true;
-      st.splitFilterSig = currentFilterSig();
-    }
+    if (state.searchMatches?.has(afterId)) state.searchMatches.add(r.id);
     frag.appendChild(card);
     state.counts[countBucket(r)] += 1;
   });
@@ -2573,6 +2564,7 @@ function resetView() {
   $("resumeBtn").hidden = true;
   $("grid").innerHTML = "";
   state.cards.clear();
+  state.searchMatches = null;
   state.selected.clear();
   state.counts = { pos: 0, skip: 0, unc: 0 };
   state.movedPos = 0;
@@ -3452,33 +3444,8 @@ async function init() {
   if ($("tfT")) fillAttrSelect($("tfT"), "t", ATTR_TEXT.all, { skip: true });
   if ($("tfB")) fillAttrSelect($("tfB"), "b", ATTR_TEXT.all, { skip: true });
   if ($("tfFish")) fillAttrSelect($("tfFish"), "fish", ATTR_TEXT.all, { skip: true });
-  const applyTagFilters = () => {
-    state.tagFilter = {
-      q: ($("tagSearch") ? $("tagSearch").value.trim() : ""),
-      h: ($("tfH") ? $("tfH").value : ""),
-      t: ($("tfT") ? $("tfT").value : ""),
-      b: ($("tfB") ? $("tfB").value : ""),
-      g: Boolean($("tfG") && $("tfG").checked),
-      fish: ($("tfFish") ? $("tfFish").value : ""),
-      hard: Boolean($("tfHard") && $("tfHard").checked),
-      det: Boolean($("tfDet") && $("tfDet").checked),
-      boxes: ($("tfBoxes") ? $("tfBoxes").value : ""),
-      negBoxes: ($("tfNegBoxes") ? $("tfNegBoxes").value : ""),
-    };
-    renderFolderView();
-    applyFilterVisibility(true);
-    updateBulk();
-  };
-  let tagSearchTimer = 0;
-  if ($("tagSearch")) {
-    $("tagSearch").addEventListener("input", () => {
-      clearTimeout(tagSearchTimer);
-      tagSearchTimer = setTimeout(applyTagFilters, 180);
-    });
-  }
-  for (const id of ["tfH", "tfT", "tfB", "tfG", "tfFish", "tfHard", "tfDet", "tfBoxes", "tfNegBoxes"]) {
-    if ($(id)) $(id).addEventListener("change", applyTagFilters);
-  }
+  $("tagSearchBtn").addEventListener("click", applyTagFilters);
+  bindSearchEnter($("tagFilterBar"), applyTagFilters);
   if ($("tagFlatBtn")) {
     $("tagFlatBtn").addEventListener("click", () => {
       state.flat = !state.flat;

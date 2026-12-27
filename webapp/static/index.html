@@ -92,6 +92,7 @@
   <section id="tagFilterBar" class="samples-filters tag-filter-bar" hidden>
     <button id="tagFlatBtn" class="btn ghost small" type="button" title="切换文件夹分层浏览或平铺显示全部图片">平铺全部</button>
     <input id="tagSearch" class="path tag-search" placeholder="搜索文件名 / 相对路径" spellcheck="false">
+    <button id="tagSearchBtn" class="btn primary small" type="button">搜索</button>
     <span class="samples-filter-group">
       <label class="sf">跟高<select id="tfH"></select></label>
       <label class="sf">透明<select id="tfT"></select></label>
@@ -551,16 +552,16 @@
       </div>
       <div class="spacer"></div>
       <input id="samplesSearch" class="path samples-search" placeholder="搜索文件名 / 相对路径" spellcheck="false">
+      <button id="samplesSearchBtn" class="btn primary small" type="button">搜索</button>
       <button id="samplesFlatBtn" class="btn ghost small" title="切换文件夹分层浏览或平铺显示全部匹配样本">平铺全部</button>
       <button id="samplesDupBtn" class="btn ghost small" title="全量扫描正负样本中的重复或相似照片">筛查重复</button>
       <button id="samplesHealthBtn" class="btn ghost small" title="只读检查缺图、坏图、异常框、非法标签、孤儿关联与验证集重叠">健康检查</button>
       <button id="samplesTrashBtn" class="btn ghost small" title="查看与恢复样本删除、互转、覆盖事务备份">回收站</button>
       <button id="reviewQueueBtn" class="btn ghost small" title="按低置信、标签冲突、误检、缺标签查看待复核队列">复核队列</button>
-      <button id="samplesRefresh" class="btn ghost small">刷新</button>
     </div>
     <div id="samplesRetryBar" class="ux-retry-bar" hidden></div>
 
-    <div class="samples-filters">
+    <div id="samplesFilterBar" class="samples-filters">
       <span id="samplesPosFilters" class="samples-filter-group">
         <label class="sf">跟高<select id="sfH"></select></label>
         <label class="sf">透明<select id="sfT"></select></label>
@@ -996,9 +997,9 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=2026122517"></script>
-<script src="/static/studio.js?v=2026122602"></script>
-<script src="/static/samples.js?v=2026122514"></script>
+<script src="/static/app.js?v=2026122703"></script>
+<script src="/static/studio.js?v=2026122701"></script>
+<script src="/static/samples.js?v=2026122701"></script>
 <script src="/static/logs.js?v=2026122505"></script>
 <script src="/static/health.js?v=2026122506"></script>
 <script src="/static/trash.js?v=2026122505"></script>

@@ -13,6 +13,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -211,6 +212,8 @@ def register_samples(app, ctx):
     c_names = list(ctx["c_names"])
     add_log = ctx.get("add_log") or (lambda *a, **kw: None)
     thumb_dir = webapp / "work" / "sample_thumbs"
+    searches = OrderedDict()
+    search_lock = threading.Lock()
 
     def _root(kind):
         if kind == "pos":
@@ -308,9 +311,17 @@ def register_samples(app, ctx):
                      q: str = "", h: str = "", t: str = "", b: str = "",
                      fish: str = "", g: str = "", hard: str = "", det_hard: str = "",
                      reason: str = "", path: str = "", boxes: str = "",
-                     neg_boxes: str = "", dir: str = "", flat: str = ""):
+                     neg_boxes: str = "", dir: str = "", flat: str = "", search: str = ""):
         root = _root(kind)
         data = _cached_manifest(kind)
+        saved_rels = None
+        if search and search != "new":
+            with search_lock:
+                saved = searches.get(search)
+                if saved is None or saved[:2] != (kind, root):
+                    raise HTTPException(status_code=409, detail="搜索结果已失效，请重新搜索")
+                searches.move_to_end(search)
+                saved_rels = saved[2]
         cur_dir_parts = [p for p in str(dir or "").replace("\\", "/").split("/")
                          if p and p not in (".", "..")]
         cur_dir = "/".join(cur_dir_parts)
@@ -329,8 +340,8 @@ def register_samples(app, ctx):
             "boxes": _to_int(boxes),
             "neg_boxes": (neg_boxes or "").strip(),
         }
-        rows = []
-        for rel, e in data.items():
+        rows = [] if saved_rels is None else [(rel, data[rel]) for rel in saved_rels if rel in data]
+        for rel, e in data.items() if saved_rels is None else ():
             low = rel.lower()
             if flt["q"] and flt["q"].lower() not in low:
                 continue
@@ -371,6 +382,32 @@ def register_samples(app, ctx):
                     continue
             rows.append((rel, e))
 
+        def _sort_key(item):
+            rel, entry = item
+            added = str(entry.get("added_at") or "").strip()
+            if added:
+                try:
+                    return time.mktime(time.strptime(added, "%Y-%m-%d %H:%M:%S")), rel.lower()
+                except (ValueError, OverflowError, OSError):
+                    pass
+            ts = _file_ts(root / rel)
+            if ts <= 0:
+                updated = str(entry.get("updated_at") or "").strip()
+                try:
+                    ts = time.mktime(time.strptime(updated, "%Y-%m-%d %H:%M:%S"))
+                except (ValueError, OverflowError, OSError):
+                    ts = 0.0
+            return ts, rel.lower()
+
+        if search == "new":
+            rows.sort(key=_sort_key, reverse=True)
+            search = uuid.uuid4().hex
+            # 固定成员和顺序，翻页时仍从清单读取这些图片的最新标注。
+            with search_lock:
+                searches[search] = (kind, root, tuple(rel for rel, _ in rows))
+                if len(searches) > 32:
+                    searches.popitem(last=False)
+
         matched_total = len(rows)
         folder_counts = {}
         if is_flat:
@@ -404,25 +441,8 @@ def register_samples(app, ctx):
             for name, cnt in sorted(folder_counts.items(), key=lambda kv: kv[0].lower())
         ]
 
-        def _entry_ts(root, rel, e):
-            """加入时间：优先清单 added_at，其次文件创建时间，最后修改时间。"""
-            s = str(e.get("added_at") or "").strip()
-            if s:
-                try:
-                    return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
-                except Exception:
-                    pass
-            ts = _file_ts(root / rel)
-            if ts > 0:
-                return ts
-            s = str(e.get("updated_at") or "").strip()
-            try:
-                return time.mktime(time.strptime(s, "%Y-%m-%d %H:%M:%S"))
-            except Exception:
-                return 0.0
-
-        target_rows.sort(key=lambda kv: (_entry_ts(root, kv[0], kv[1]), kv[0].lower()),
-                         reverse=True)
+        if not search:
+            target_rows.sort(key=_sort_key, reverse=True)
 
         total = len(target_rows)
         size = max(1, min(MAX_PAGE_SIZE, page_size or DEFAULT_PAGE_SIZE))
@@ -497,6 +517,7 @@ def register_samples(app, ctx):
         neg_total = len(data) if kind == "neg" else len(_cached_manifest("neg"))
         return {
             "ok": True, "kind": kind, "dir": cur_dir, "flat": is_flat,
+            "search": search,
             "folders": folders, "folder_total": len(folders),
             "matched_total": matched_total,
             "total": total, "page": cur, "pages": pages,
@@ -558,6 +579,7 @@ def register_samples(app, ctx):
         missing = []
         failed_items = []
         orig_entries = {}
+        summaries = []
         after_ts = now_str()
         with lock:
             data = _read(kind)
@@ -588,6 +610,7 @@ def register_samples(app, ctx):
                     entry["reason"] = str(req.reason)
                 entry["updated_at"] = after_ts
                 data[key] = entry
+                summaries.append(_summary(kind, key, entry))
                 updated += 1
             if updated:
                 _write(kind, data)
@@ -613,7 +636,7 @@ def register_samples(app, ctx):
                     stats={"样本库": klbl, "更新成功": updated, "缺失": len(missing)},
                     details=list(req.rels[:40]))
         return {"ok": True, "updated": updated, "missing": missing,
-                "failed_items": failed_items, "tx_id": tx_id}
+                "failed_items": failed_items, "tx_id": tx_id, "items": summaries}
 
     @app.post("/api/samples/boxes")
     def samples_boxes(req: BoxesReq):
@@ -1030,7 +1053,8 @@ def register_samples(app, ctx):
                            "联动负样本": len(linked_neg_gone), "失败": len(failed_items)},
                     details=[f"[删除] {k}" for k in gone] + [f"[联动负样本] {k}" for k in linked_neg_gone])
         return {"ok": True, "removed": removed, "files_deleted": files_deleted,
-                "missing": missing, "failed_items": failed_items, "tx_id": tx_id}
+                "missing": missing, "failed_items": failed_items, "tx_id": tx_id,
+                "removed_rels": gone}
 
     @app.post("/api/samples/convert")
     def samples_convert(req: ConvertReq):
@@ -1056,6 +1080,7 @@ def register_samples(app, ctx):
         failed_items = []
         moved_files = []
         moved_meta = []
+        removed_rels = []
         stale_linked_neg_files = []
         pos_snap = {}
         neg_snap = {}
@@ -1131,6 +1156,7 @@ def register_samples(app, ctx):
                                           bool(entry.get("hard_example")),
                                           False)
                 src_data.pop(key, None)
+                removed_rels.append(key)
                 dst_data[dst_rel] = new
                 created_keys[dst_kind].append(dst_rel)
                 converted += 1
@@ -1204,7 +1230,7 @@ def register_samples(app, ctx):
                     details=list(req.rels[:30]) + [f"[失败] {x}" for x in failed])
         return {"ok": True, "converted": converted, "moved": moved,
                 "missing": missing, "failed": failed, "failed_items": failed_items,
-                "tx_id": tx_id}
+                "tx_id": tx_id, "removed_rels": removed_rels}
 
     # ---------------- 重复 / 相似照片全量筛查（v2：MD5 + 256位dHash + 24×24 彩色 NCC） ----------------
     dup_cache_file = webapp / "work" / "sample_dups_cache.json"

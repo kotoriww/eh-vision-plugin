@@ -2349,7 +2349,7 @@ def _entry_split_children(si, items):
 
 
 def _prepare_history_items(items):
-    """兼容旧历史：拆分子项移回原图之后；旧拆分缺 split_undo 时补上撤回信息。"""
+    """把拆分子图排回原图之后，并恢复旧记录的撤回信息和分组。"""
     kids_of = {}
     child_ids = set()
     for si in items:
@@ -2367,15 +2367,20 @@ def _prepare_history_items(items):
                 "paths": [str(k.get("path")) for k in kids if k.get("path")],
                 "legacy": True,
             }
-    if not kids_of:
-        return items
     out = []
+    split_roots = {}
     for si in items:
-        if id(si) in child_ids:
+        root = id(si)
+        if root in child_ids:
             continue
-        out.append(si)
-        out.extend(kids_of.get(id(si), []))
-    return out
+        pending = [si]
+        while pending:
+            child = pending.pop()
+            out.append(child)
+            if root in kids_of:
+                split_roots[id(child)] = root
+                pending.extend(reversed(kids_of.get(id(child), [])))
+    return out, split_roots
 
 
 def _next_crop_idx(folder, stem, kind):
@@ -3611,8 +3616,7 @@ def history_open(hid: str):
         return {"ok": False, "error": "正在识别中，请稍后再打开历史"}
     clear_items()
     out = []
-    items = _dedupe_history_items(_prepare_history_items(
-        [si for si in (entry.get("items") or []) if isinstance(si, dict)]))
+    items, split_roots = _prepare_history_items(_dedupe_history_items(entry.get("items") or []))
     # 旧历史没有记录相对目录时，按来源根目录从文件路径反推
     src_root = None
     if entry.get("kind", "folder") == "folder" and entry.get("source"):
@@ -3622,6 +3626,7 @@ def history_open(hid: str):
             src_root = None
     # 兼容旧历史快照：若历史里记录了 linked_neg_rel 但缺少 neg_boxes，从负样本清单补回
     neg_manifest_cache = None
+    split_groups = {}
     with ITEMS_LOCK:
         for si in items:
             path = si.get("path") or ""
@@ -3712,6 +3717,10 @@ def history_open(hid: str):
                     neg_boxes = list(ne.get("boxes") or [])
                     res["neg_boxes"] = neg_boxes
             iid = uuid.uuid4().hex
+            split_root = split_roots.get(id(si))
+            split_group = None
+            if split_root is not None:
+                split_group, rel_dir = split_groups.setdefault(split_root, (iid, rel_dir))
             it = {"id": iid, "name": name, "path": path, "source": "history",
                   "prefix": si.get("prefix", ""), "group": si.get("group", ""),
                   "dir": rel_dir, "moved": bool(si.get("moved")), "result": res}
@@ -3721,7 +3730,7 @@ def history_open(hid: str):
                 it["split_undo"] = si["split_undo"]
             ITEMS[iid] = it
             out.append({"id": iid, "name": name, "group": si.get("group", ""),
-                        "dir": rel_dir,
+                        "dir": rel_dir, "split_group": split_group,
                         "skip": bool(res.get("skip")),
                         "uncertain": bool(res.get("uncertain")),
                         "conf": res.get("conf", 0), "g": gflag,

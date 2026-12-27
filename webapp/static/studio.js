@@ -1047,7 +1047,6 @@ async function closeBoxEditor() {
     const s = boxEd.sample;
     const it = sampleItem();
     const editSeq = boxEd.sampleEditSeq;
-    let savedRel = "";
     if (sampleDirty()) {
       const wantSave = await window.ehConfirm("有未保存的画框/标签修改，是否保存后关闭？", {
         title: "未保存的修改", tone: "warn", okText: "保存并关闭", cancelText: "不保存关闭",
@@ -1057,12 +1056,9 @@ async function closeBoxEditor() {
         const ok = await sampleSave({ close: false, silent: true });
         if (!ok) return;
         if (boxEd.sample !== s || boxEd.sampleEditSeq !== editSeq || sampleItem() !== it) return;
-        savedRel = it ? it.rel : "";
       }
     }
-    const savedAny = !!s.savedAny;
     closeSampleModal();
-    if ((savedRel || savedAny) && s.onSaved) s.onSaved(savedRel || (it ? it.rel : ""));
     return;
   }
   commitBoxEditor();
@@ -1362,7 +1358,6 @@ function openSampleBoxEditor(opts) {
   // 样本管理弹层层级更高，画框时临时置顶
   $("boxModal").style.zIndex = "200";
   boxEd.sample = opts;
-  boxEd.sample.savedAny = false;
   boxEd.sampleIndex = Math.max(0, Math.min(opts.items.length - 1, opts.index || 0));
   loadSampleEditor();
 }
@@ -1453,17 +1448,14 @@ async function sampleSave(opts) {
     }
     if (labelsChanged) it.hard_example = true;
   }
-  s.savedAny = true;
+  if (s.onSaved) s.onSaved(it);
   const stillSame = (
     boxEd.sample === s
     && boxEd.sampleEditSeq === editSeq
     && sampleItem() === it
     && !$("boxModal").hidden
   );
-  if (!stillSame) {
-    if (s.onSaved) s.onSaved(targetRel);
-    return false;
-  }
+  if (!stillSame) return false;
   if (s.kind === "pos") {
     boxEd.negOrig = cloneBoxes(rawNegSnap);
     if (resp && resp.neg_box_count && !o.silent) {
@@ -1474,7 +1466,6 @@ async function sampleSave(opts) {
   if (!o.silent) toast("已保存");
   if (o.close !== false) {
     closeSampleModal();
-    if (s.onSaved) s.onSaved(targetRel);
   }
   return true;
 }

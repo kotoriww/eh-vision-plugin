@@ -284,7 +284,8 @@ def check_model_compatibility(target: str, model_path: Path) -> Tuple[bool, str]
 
     # 轻量检查：若是 JSON 元数据测试桩或 PyTorch 权重，进行结构校验
     try:
-        head = p.read_bytes()[:4]
+        with p.open("rb") as f:
+            head = f.read(4)
     except OSError as e:
         return False, f"读取权重头部失败：{e}"
 
@@ -314,7 +315,8 @@ def check_model_compatibility(target: str, model_path: Path) -> Tuple[bool, str]
                         "head_t.weight": 2, "t_head.weight": 2,
                         "head_b.weight": 3, "b_head.weight": 3,
                         "head_fish.weight": 2, "fish_head.weight": 2,
-                        "head_g.weight": 2, "g_head.weight": 2,
+                        # 木履是二分类，推理模型使用单个 logit 再取 sigmoid。
+                        "head_g.weight": 1, "g_head.weight": 1,
                     }
                     for k, exp_out in dim_checks.items():
                         if k in sd and hasattr(sd[k], "shape") and len(sd[k].shape) >= 1:

@@ -30,15 +30,14 @@
     folderPage: 1, folderPages: new Map(), folderLastChild: new Map(), scrollToFolder: "", lastFlatPage: 1,
     dirBackStack: [], dirFwdStack: [],
     folderPageSize: loadPs(FOLDER_PS_KEY, DEFAULT_FOLDER_PAGE_SIZE),
-    q: "", dir: "", flat: false, folders: [], folderTotal: 0, matchedTotal: 0,
+    search: "", filters: new URLSearchParams(), dir: "", flat: false, folders: [], folderTotal: 0, matchedTotal: 0,
     reasons: [], items: [], sel: new Set(), cur: null,
   };
   const V = { on: false, scale: 1, tx: 0, ty: 0, drag: null };
 
   const byId = (id) => document.getElementById(id);
-  let searchTimer = null;
   let loadSeq = 0;
-  const boxViews = [];
+  const boxViews = new Map();
   let boxRaf = 0;
   let boxRO = null;
   let sdWrapEl = null;
@@ -80,14 +79,10 @@
 
   /* ---------- 列表 ---------- */
 
-  function buildQuery() {
+  function readFilters() {
     const p = new URLSearchParams();
-    p.set("kind", S.kind);
-    p.set("page", String(S.page));
-    p.set("page_size", String(S.pageSize));
-    if (S.q) p.set("q", S.q);
-    if (S.flat) p.set("flat", "1");
-    else if (S.dir) p.set("dir", S.dir);
+    const q = byId("samplesSearch").value.trim();
+    if (q) p.set("q", q);
     if (S.kind === "pos") {
       if (byId("sfH").value !== "") p.set("h", byId("sfH").value);
       if (byId("sfT").value !== "") p.set("t", byId("sfT").value);
@@ -108,7 +103,27 @@
     if (S.kind === "pos" && negBoxEl && negBoxEl.value !== "") {
       p.set("neg_boxes", negBoxEl.value);
     }
+    return p;
+  }
+
+  function buildQuery() {
+    const p = new URLSearchParams(S.filters);
+    p.set("kind", S.kind);
+    p.set("page", String(S.page));
+    p.set("page_size", String(S.pageSize));
+    p.set("search", S.search || "new");
+    if (S.flat) p.set("flat", "1");
+    else if (S.dir) p.set("dir", S.dir);
     return p.toString();
+  }
+
+  function searchSamples() {
+    S.filters = readFilters();
+    S.search = "";
+    S.page = 1;
+    S.folderPage = 1;
+    S.lastFlatPage = 1;
+    return load();
   }
 
   async function load() {
@@ -127,6 +142,7 @@
       return;
     }
     if (seq !== loadSeq) return;
+    S.search = data.search || "";
     S.items = data.items || [];
     S.total = data.total || 0;
     S.page = data.page || 1;
@@ -151,6 +167,10 @@
   function updateTabs(posTotal, negTotal) {
     byId("samplesTabPos").textContent = "正样本" + (posTotal !== undefined ? "（" + posTotal + "）" : "");
     byId("samplesTabNeg").textContent = "负样本" + (negTotal !== undefined ? "（" + negTotal + "）" : "");
+    updateCount();
+  }
+
+  function updateCount() {
     const countText = (!S.flat && (S.folders.length || S.dir))
       ? ("当前目录 " + S.total + " 张 · 匹配共 " + S.matchedTotal + " 张 · 每页 " + S.pageSize)
       : ("共 " + S.total + " 条 · 每页 " + S.pageSize);
@@ -165,19 +185,20 @@
     all.value = "";
     all.textContent = "全部";
     sel.appendChild(all);
-    for (const r of S.reasons) {
+    const reasons = cur && !S.reasons.includes(cur) ? [...S.reasons, cur] : S.reasons;
+    for (const r of reasons) {
       const op = document.createElement("option");
       op.value = r;
       op.textContent = r;
       sel.appendChild(op);
     }
-    if (cur && S.reasons.includes(cur)) sel.value = cur;
+    if (cur) sel.value = cur;
   }
 
   function syncBoxOptions(max) {
     const sel = byId("sfBoxes");
     const cur = sel.value;
-    const top = Math.max(0, Number(max) || 0);
+    const top = Math.max(0, Number(max) || 0, Number(cur) || 0);
     const prefix = S.kind === "neg" ? "负" : "正";
     const lab = byId("sfBoxesLabel");
     if (lab) lab.textContent = S.kind === "neg" ? "负框数量" : "正框数量";
@@ -255,7 +276,7 @@
     if (boxRaf) return;
     boxRaf = requestAnimationFrame(() => {
       boxRaf = 0;
-      for (const v of boxViews) drawBoxes(v);
+      for (const v of boxViews.values()) drawBoxes(v);
     });
   }
 
@@ -444,17 +465,11 @@
       if (sdWrapEl) boxRO.observe(sdWrapEl);
     }
     grid.innerHTML = "";
-    boxViews.length = 0;
+    boxViews.clear();
     if (!S.items.length && (!S.folders.length || S.flat)) {
       grid.appendChild(mk("div", "samples-empty", "没有匹配的样本"));
     }
     for (const it of S.items) grid.appendChild(cardFor(it));
-
-    const all = byId("samplesAll");
-    const pageRels = S.items.map((x) => x.rel);
-    const picked = pageRels.filter((r) => S.sel.has(r)).length;
-    all.checked = pageRels.length > 0 && picked === pageRels.length;
-    all.indeterminate = picked > 0 && picked < pageRels.length;
 
     renderPager();
     updateSel();
@@ -519,7 +534,7 @@
     boxCv.className = "samples-boxes";
     thumb.appendChild(boxCv);
     if (boxRO) boxRO.observe(thumb);
-    boxViews.push({ img, cv: boxCv, wrap: thumb, it });
+    boxViews.set(it.rel, { img, cv: boxCv, wrap: thumb, card, it });
     img.addEventListener("load", scheduleBoxes);
     if (img.complete) setTimeout(scheduleBoxes, 0);
     const cnt = it.box_count || 0;
@@ -637,10 +652,10 @@
         };
         saveBtn.disabled = true;
         try {
-          await postJson("/api/samples/update", payload);
-          saveBtn.classList.remove("dirty");
+          const result = await postJson("/api/samples/update", payload);
+          if (!result.updated) throw new Error("样本不存在或已被移动");
+          applySavedSamples(payload.kind, result);
           toast("已保存");
-          await load();
         } catch (e) {
           toast("保存失败：" + e.message, true);
         } finally {
@@ -674,10 +689,10 @@
         };
         saveBtn.disabled = true;
         try {
-          await postJson("/api/samples/update", payload);
-          saveBtn.classList.remove("dirty");
+          const result = await postJson("/api/samples/update", payload);
+          if (!result.updated) throw new Error("样本不存在或已被移动");
+          applySavedSamples(payload.kind, result);
           toast("已保存");
-          await load();
         } catch (e) {
           toast("保存失败：" + e.message, true);
         } finally {
@@ -730,6 +745,50 @@
     updateSel();
   }
 
+  function refreshSampleCard(it) {
+    const view = boxViews.get(it.rel);
+    if (!view || view.it !== it || !view.card.isConnected) return;
+    if (boxRO) boxRO.unobserve(view.wrap);
+    view.card.replaceWith(cardFor(it));
+    scheduleBoxes();
+  }
+
+  function applySavedSamples(kind, result) {
+    if (S.kind !== kind) return;
+    for (const saved of result.items || []) {
+      const it = boxViews.get(saved.rel)?.it;
+      if (!it) continue;
+      Object.assign(it, saved);
+      refreshSampleCard(it);
+    }
+  }
+
+  function removeSampleCards(kind, rels) {
+    if (S.kind !== kind || !rels.length) return;
+    const removed = new Set(rels);
+    const grid = byId("samplesGrid");
+    for (const rel of removed) {
+      S.sel.delete(rel);
+      const view = boxViews.get(rel);
+      if (!view) continue;
+      if (boxRO) boxRO.unobserve(view.wrap);
+      view.card.remove();
+      boxViews.delete(rel);
+    }
+    if (S.cur && removed.has(S.cur.rel)) closeDetail();
+    const before = S.items.length;
+    S.items = S.items.filter((it) => !removed.has(it.rel));
+    const count = before - S.items.length;
+    if (count && !S.items.length && !grid.children.length) {
+      grid.appendChild(mk("div", "samples-empty", "本页没有样本"));
+    }
+    S.total = Math.max(0, S.total - count);
+    S.matchedTotal = Math.max(0, S.matchedTotal - count);
+    updateCount();
+    renderPager();
+    updateSel();
+  }
+
   function renderSelectionClasses() {
     const cards = byId("samplesGrid").querySelectorAll(".samples-card");
     let i = 0;
@@ -743,6 +802,10 @@
   }
 
   function updateSel() {
+    const all = byId("samplesAll");
+    const picked = S.items.filter((it) => S.sel.has(it.rel)).length;
+    all.checked = picked > 0 && picked === S.items.length;
+    all.indeterminate = picked > 0 && picked < S.items.length;
     const n = S.sel.size;
     byId("samplesSelInfo").textContent = "已选 " + n;
     byId("samplesBatchCount").textContent = "已选 " + n;
@@ -820,12 +883,13 @@
   function openBoxFor(it) {
     if (!window.openSampleBoxEditor) { toast("画框编辑器未加载", true); return; }
     const idx = S.items.findIndex((x) => x.rel === it.rel);
+    const kind = S.kind;
     window.openSampleBoxEditor({
-      kind: S.kind,
+      kind,
       items: S.items,
       index: idx < 0 ? 0 : idx,
-      onSaved: () => { closeDetail(); load(); },
-      onConverted: () => { S.sel.delete(it.rel); closeDetail(); load(); },
+      onSaved: refreshSampleCard,
+      onConverted: (rel) => removeSampleCards(kind, [rel]),
     });
   }
 
@@ -897,12 +961,11 @@
       payload.reason = byId("sdReason").value;
     }
     try {
-      await postJson("/api/samples/update", payload);
+      const result = await postJson("/api/samples/update", payload);
+      if (!result.updated) throw new Error("样本不存在或已被移动");
+      applySavedSamples(payload.kind, result);
       toast("已保存");
-      await load();
-      const fresh = S.items.find((x) => x.rel === it.rel);
-      if (fresh) openDetail(fresh);
-      else closeDetail();
+      if (S.cur === it) openDetail(it);
     } catch (e) {
       toast("保存失败：" + e.message, true);
     }
@@ -944,7 +1007,6 @@
     window.ehShowBatchRetry(title, failedItems || [], async (retryRels) => {
       const r2 = await execRetry(retryRels);
       bindBatchRetry(title, (r2 && r2.failed_items) || [], execRetry);
-      await load();
     });
   }
 
@@ -957,14 +1019,17 @@
     }
     try {
       const r = await postJson("/api/samples/update", payload);
+      applySavedSamples(payload.kind, r);
       toast("已更新 " + r.updated + " 条" + (r.tx_id ? "（可在回收站恢复）" : ""));
       bindBatchRetry("批量更新标签", r.failed_items || [], async (retryRels) => {
         const r2 = await postJson("/api/samples/update", { ...payload, rels: retryRels });
+        applySavedSamples(payload.kind, r2);
         toast("重试完成：更新 " + r2.updated + " 条");
         return r2;
       });
       S.sel.clear();
-      await load();
+      renderSelectionClasses();
+      updateSel();
     } catch (e) {
       toast("批量更新失败：" + e.message, true);
     }
@@ -983,17 +1048,16 @@
     try {
       const r = await postJson("/api/samples/convert",
         { kind: reqKind, rels, to: reqTo });
+      removeSampleCards(reqKind, [...(r.removed_rels || []), ...(r.missing || [])]);
       toast("已互转 " + r.converted + " 条" +
         (r.missing && r.missing.length ? "，缺失 " + r.missing.length + " 条" : "") +
         (r.failed && r.failed.length ? "，失败 " + r.failed.length + " 条" : ""));
       bindBatchRetry("批量正负互转", r.failed_items || [], async (retryRels) => {
         const r2 = await postJson("/api/samples/convert", { kind: reqKind, rels: retryRels, to: reqTo });
+        removeSampleCards(reqKind, [...(r2.removed_rels || []), ...(r2.missing || [])]);
         toast("重试互转完成：成功 " + r2.converted + " 条");
         return r2;
       });
-      S.sel.clear();
-      closeDetail();
-      await load();
     } catch (e) {
       toast("互转失败：" + e.message, true);
     }
@@ -1011,17 +1075,16 @@
     try {
       const r = await postJson("/api/samples/delete",
         { kind: reqKind, rels, delete_file: delFile });
+      removeSampleCards(reqKind, [...(r.removed_rels || []), ...(r.missing || [])]);
       toast("已移除 " + r.removed + " 条" +
         (r.files_deleted ? "，删除文件 " + r.files_deleted + " 个" : "") +
         (r.tx_id ? "（已备份至回收站）" : ""));
       bindBatchRetry("批量删除样本", r.failed_items || [], async (retryRels) => {
         const r2 = await postJson("/api/samples/delete", { kind: reqKind, rels: retryRels, delete_file: delFile });
+        removeSampleCards(reqKind, [...(r2.removed_rels || []), ...(r2.missing || [])]);
         toast("重试删除完成：移除 " + r2.removed + " 条");
         return r2;
       });
-      S.sel.clear();
-      closeDetail();
-      await load();
     } catch (e) {
       toast("删除失败：" + e.message, true);
     }
@@ -1048,16 +1111,15 @@
     S.dirBackStack.length = 0;
     S.dirFwdStack.length = 0;
     S.scrollToFolder = "";
-    S.q = "";
-    byId("samplesSearch").value = "";
     S.sel.clear();
     resetFilters();
     syncKindUI();
     closeDetail();
-    load();
+    searchSamples();
   }
 
   function resetFilters() {
+    byId("samplesSearch").value = "";
     for (const id of ["sfH", "sfT", "sfB", "sfFish", "sfReason", "sfPath", "sfBoxes", "sfNegBoxes"]) {
       if (byId(id)) byId(id).value = "";
     }
@@ -1196,28 +1258,15 @@
       });
     }
 
-    byId("samplesRefresh").addEventListener("click", () => load());
     byId("sdClose").addEventListener("click", closeDetail);
 
     byId("samplesTabPos").addEventListener("click", () => setKind("pos"));
     byId("samplesTabNeg").addEventListener("click", () => setKind("neg"));
 
-    byId("samplesSearch").addEventListener("input", (e) => {
-      clearTimeout(searchTimer);
-      const v = e.target.value.trim();
-      searchTimer = setTimeout(() => {
-        S.q = v;
-        S.page = 1;
-        load();
-      }, 320);
-    });
-
-    for (const id of ["sfH", "sfT", "sfB", "sfReason", "sfG", "sfFish",
-                      "sfHard", "sfDet", "sfNegHard", "sfBoxes", "sfNegBoxes"]) {
-      if (byId(id)) byId(id).addEventListener("change", () => { S.page = 1; load(); });
-    }
-    byId("sfPath").addEventListener("change", () => { S.page = 1; load(); });
-    byId("samplesFilterReset").addEventListener("click", () => { resetFilters(); load(); });
+    byId("samplesSearchBtn").addEventListener("click", searchSamples);
+    bindSearchEnter(byId("samplesSearch"), searchSamples);
+    bindSearchEnter(byId("samplesFilterBar"), searchSamples);
+    byId("samplesFilterReset").addEventListener("click", () => { resetFilters(); searchSamples(); });
 
     byId("samplesPrev").addEventListener("click", () => {
       if (S.page <= 1) return;
@@ -1404,13 +1453,12 @@
       resetFilters();
       S.flat = true;
       S.dir = "";
-      S.q = String(rel || "").trim();
       const sInput = byId("samplesSearch");
-      if (sInput) sInput.value = S.q;
+      if (sInput) sInput.value = String(rel || "").trim();
       S.page = 1;
       if (!showPage("samples", true, true)) return;
       syncKindUI();
-      load();
+      searchSamples();
     };
 
     if (location.pathname.startsWith("/samples")) {
