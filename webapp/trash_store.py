@@ -2,7 +2,7 @@
 
 设计原则：
 - 仅对新发生的写操作（delete / convert / update / boxes）记录事务备份，绝不自动迁移或清理旧库。
-- 回收站目录位于 webapp/work/trash/<tx_id>/，默认有效期 14 天；超期仅标记为「已过期可清理」，不静默自动删除。
+- 回收站目录位于 webapp/work/trash/<tx_id>/，默认保留 14 天，过期备份由 Web 定期清理。
 - 恢复时在双清单锁（pos_lock -> neg_lock）内先检测冲突：默认 conflict_policy="abort" 拒绝静默覆盖，
   由调用方显式选择 rename（保留两者）/ overwrite（覆盖现有）/ skip（跳过冲突）。
 """
@@ -18,6 +18,8 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from cache_maintenance import DAY, prune_cache
 
 DEFAULT_TTL_DAYS = 14
 VALID_CONFLICT_POLICIES = frozenset({"abort", "rename", "overwrite", "skip"})
@@ -107,9 +109,11 @@ class TrashStore:
         tid = str(tx_id or "").strip()
         if not tid or "/" in tid or "\\" in tid or ".." in tid:
             raise ValueError(f"非法事务 ID: {tx_id}")
-        d = (self.root / tid).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        d.relative_to(self.root.resolve())
+        root = self.root.resolve()
+        d = root / tid
+        if d.parent != root or d.resolve() != d or d.is_symlink() or d.is_junction():
+            raise ValueError(f"非法事务目录: {tx_id}")
         return d
 
     def create_tx(
@@ -250,29 +254,41 @@ class TrashStore:
             tx_dir = self._tx_dir(tx_id)
         except ValueError as e:
             return {"ok": False, "status_code": 400, "error": str(e)}
-        existed_db = self.db.delete_trash_tx(self.root_key, tx_id)
+        existed_db = self.db.get_trash_tx(self.root_key, tx_id) is not None
         if not tx_dir.exists() and not existed_db:
             return {"ok": False, "status_code": 404, "error": "回收站记录不存在"}
-        sz = _dir_size(tx_dir) if tx_dir.exists() else 0
-        if tx_dir.exists():
-            shutil.rmtree(str(tx_dir))
+        try:
+            sz = _dir_size(tx_dir) if tx_dir.exists() else 0
+            if tx_dir.exists():
+                shutil.rmtree(tx_dir)
+        except OSError as e:
+            return {"ok": False, "status_code": 423, "error": f"无法清理回收站备份：{e}"}
+        if existed_db:
+            self.db.delete_trash_tx(self.root_key, tx_id)
         return {"ok": True, "tx_id": tx_id, "freed_bytes": sz}
 
     def purge_expired(self) -> Dict[str, Any]:
         now_ts = self._now_ts()
         purged: List[str] = []
         freed_bytes = 0
-        for tx in self.db.list_trash_txs(self.root_key):
+        records = self.db.list_trash_txs(self.root_key)
+        protected = set()
+        for tx in records:
             tid = str(tx.get("tx_id") or "")
             if not tid:
                 continue
+            protected.add(self.root / tid)
             if now_ts > float(tx.get("expires_ts") or 0) or bool(tx.get("restored")):
-                child = self.root / tid
-                if child.is_dir():
-                    freed_bytes += _dir_size(child)
-                    shutil.rmtree(str(child), ignore_errors=True)
-                self.db.delete_trash_tx(self.root_key, tid)
-                purged.append(tid)
+                result = self.delete_tx(tid)
+                if result.get("ok"):
+                    freed_bytes += result["freed_bytes"]
+                    purged.append(tid)
+        if self.root.is_dir():
+            protected.update(p for p in self.root.iterdir() if (p / "tx.json").is_file())
+        _, orphan_bytes = prune_cache(self.root, r"\d{8}_\d{6}_[a-z_]+_[0-9a-f]{6}",
+                                      max_age=self.ttl_days * DAY, directories=True,
+                                      protected=protected, now=now_ts)
+        freed_bytes += orphan_bytes
         return {
             "ok": True,
             "purged_count": len(purged),

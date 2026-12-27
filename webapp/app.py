@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List
 
@@ -52,12 +53,18 @@ import health_api  # noqa: E402
 import tasks_api  # noqa: E402
 
 import compression  # noqa: E402
+from cache_maintenance import (
+    DAY, GIB, atomic_cache_write, mark_cache_used, prune_cache, prune_compression_temps,
+)
 
 WEBAPP = Path(__file__).resolve().parent
 WORK = WEBAPP / "work"
 UPLOAD = WORK / "uploads"
 TMP = WORK / "tmp"
 THUMBS = WORK / "thumbs"
+RECOVERY = WORK / "recovery"
+PM_TEMP_LOCK = threading.Lock()
+ACTIVE_PM_TEMP = set()
 for d in (UPLOAD, TMP, THUMBS):
     d.mkdir(parents=True, exist_ok=True)
 
@@ -249,7 +256,19 @@ LOGS = logs_api.LogStore(
     db=STATE_DB,
 )
 
-app = FastAPI(title="EH 鞋履打标工作台")
+@asynccontextmanager
+async def _lifespan(_app):
+    stopped = threading.Event()
+    if not TEST_MODE:
+        threading.Thread(target=_work_cache_worker, args=(stopped,), daemon=True,
+                         name="web-cache-maintenance").start()
+    try:
+        yield
+    finally:
+        stopped.set()
+
+
+app = FastAPI(title="EH 鞋履打标工作台", lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=str(WEBAPP / "static")), name="static")
 
 
@@ -561,6 +580,7 @@ def remove_pos_keys(keys):
 
 
 ARCHIVE_VERSION = "v2"
+ARCHIVE_CACHE_MARKERS = (".archive_cache", ".extract_meta_v4.json", f".extracted_{ARCHIVE_VERSION}")
 
 
 def _clean_rel(name):
@@ -744,6 +764,8 @@ def extract_archive_entries(archive: Path, out_dir: Path = None, warnings=None,
     if out.exists():
         shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
+    if use_cache:
+        (out / ARCHIVE_CACHE_MARKERS[0]).touch()
     crc_kept = []
     bad_files = []
     partial_err = ""
@@ -1117,11 +1139,13 @@ def create_job(mode: str):
     return job
 
 
-def load_history():
+def load_history(*, strict=False):
     try:
         STATE_DB.migrate_history_json(HISTORY_F)
         return STATE_DB.load_history()
     except Exception:
+        if strict:
+            raise
         return []
 
 
@@ -1287,6 +1311,68 @@ def _dedupe_history_items(items):
 
 
 HIST_SAVE_Q = queue.Queue(maxsize=1)
+DELETED_HISTORY_IDS = set()
+PENDING_ARCHIVE_CLEANUP = set()
+
+
+def _history_archive_dirs(items):
+    dirs = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        undo = item.get("undo")
+        src_dir = undo.get("src_dir") if isinstance(undo, dict) else None
+        for raw in (item.get("path"), src_dir):
+            if not raw:
+                continue
+            try:
+                rel = Path(os.path.abspath(raw)).relative_to(TMP)
+            except (TypeError, ValueError, OSError):
+                continue
+            if rel.parts and re.fullmatch(r".+_[0-9a-f]{10}", rel.parts[0], re.I):
+                dirs.add(TMP / rel.parts[0])
+    return dirs
+
+
+def _queue_archive_cleanup(entries):
+    for entry in entries:
+        PENDING_ARCHIVE_CLEANUP.update(_history_archive_dirs(entry.get("items") or ()))
+
+
+def _cleanup_history_archives(entries):
+    """在文件操作、识别任务和历史锁内，只清理已无引用的解压缓存。"""
+    if not PENDING_ARCHIVE_CLEANUP or any(j.status == "running" or j.worker_running for j in JOBS.values()):
+        return 0
+    tmp = TMP.resolve()
+    if tmp != TMP:
+        return 0
+    in_use = set()
+    for entry in entries:
+        in_use.update(_history_archive_dirs(entry.get("items") or ()))
+    with ITEMS_LOCK:
+        in_use.update(_history_archive_dirs(ITEMS.values()))
+    removed = 0
+    for cache in PENDING_ARCHIVE_CLEANUP - in_use:
+        try:
+            if (cache.parent == tmp and cache.resolve() == cache
+                    and not cache.is_symlink() and not cache.is_junction()
+                    and any((cache / marker).is_file() for marker in ARCHIVE_CACHE_MARKERS)):
+                shutil.rmtree(cache)
+                removed += 1
+        except (OSError, RuntimeError) as e:
+            print(f"history archive cleanup failed: {e}", flush=True)
+            continue
+        PENDING_ARCHIVE_CLEANUP.discard(cache)
+    return removed
+
+
+def _flush_history_archive_cleanup():
+    if PENDING_ARCHIVE_CLEANUP:
+        try:
+            with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK:
+                _cleanup_history_archives(load_history(strict=True))
+        except Exception as e:
+            print(f"history archive cleanup failed: {e}", flush=True)
 
 
 def _history_writer():
@@ -1295,7 +1381,9 @@ def _history_writer():
         job = HIST_SAVE_Q.get()
         try:
             with HISTORY_LOCK:
-                entries = load_history()
+                if job["id"] in DELETED_HISTORY_IDS:
+                    continue
+                entries = load_history(strict=True)
                 idx = next((i for i, e in enumerate(entries)
                             if e.get("id") == job["id"]), -1)
                 if idx >= 0:
@@ -1303,6 +1391,8 @@ def _history_writer():
                 else:
                     entries.insert(0, job)
                 save_history(entries[:MAX_HISTORY])
+                _queue_archive_cleanup(entries[MAX_HISTORY:])
+            _flush_history_archive_cleanup()
         except Exception:
             pass
         finally:
@@ -1340,12 +1430,13 @@ def _queue_history_write(session, items):
 
 def sync_history(adjustments=None, selected=None):
     """把当前 ITEMS 快照写入当前历史条目（无则创建），最多保留 10 条。"""
-    if not CURRENT_SESSION:
+    session = CURRENT_SESSION
+    if not session:
         return False
     items = _dedupe_history_items(snapshot_items(adjustments or {}, selected))
     if not items:
         return False
-    _queue_history_write(dict(CURRENT_SESSION), items)
+    _queue_history_write(dict(session), items)
     return True
 
 
@@ -1435,6 +1526,7 @@ def run_reprocess_job(job, hid, todo):
                  summary=str(e), details=[str(e)])
     finally:
         job.worker_running = False
+        _flush_history_archive_cleanup()
 
 
 def _sort_items_by_bag(items):
@@ -1578,6 +1670,7 @@ def run_scan_job(job: Job, path: str):
         _log_scan_job(job, path, str(e))
     finally:
         job.worker_running = False
+        _flush_history_archive_cleanup()
 
 
 def run_resume_job(job: Job):
@@ -1609,6 +1702,7 @@ def run_resume_job(job: Job):
         _log_scan_job(job, "恢复识别", str(e))
     finally:
         job.worker_running = False
+        _flush_history_archive_cleanup()
 
 
 def run_upload_job(job: Job, saved):
@@ -1665,6 +1759,7 @@ def run_upload_job(job: Job, saved):
         _log_scan_job(job, src_label, str(e))
     finally:
         job.worker_running = False
+        _flush_history_archive_cleanup()
 
 
 LOAD_CHUNK = 12
@@ -1701,9 +1796,7 @@ def _thumb_writer(worker_id):
             if task is None:
                 return
             thumb, path, iid = task
-            tmp = path.with_suffix(f".{worker_id}.tmp")
-            thumb.save(tmp, format="JPEG", quality=88)
-            os.replace(tmp, path)
+            atomic_cache_write(path, lambda tmp: thumb.save(tmp, format="JPEG", quality=88))
         except Exception:
             pass
         finally:
@@ -2978,7 +3071,7 @@ def apply_manifest_overlay(batch):
                 res["from_manifest"] = True
 
 
-def read_drafts():
+def read_drafts(*, strict=False):
     with _DRAFT_LATEST_LOCK:
         latest = _DRAFT_LATEST
     if latest is not None:
@@ -2988,6 +3081,8 @@ def read_drafts():
         data = STATE_DB.load_all_drafts()
         return data if isinstance(data, dict) else {}
     except Exception:
+        if strict:
+            raise
         return {}
 
 
@@ -3398,7 +3493,9 @@ def pm_archive(archive: UploadFile = File(...), authorization: str = Header(""))
     if suffix not in ARCHIVE_EXTS:
         raise HTTPException(status_code=400, detail="仅支持 zip/rar/7z 压缩包")
     work_dir = TMP / f"pm_{uuid.uuid4().hex}"
-    work_dir.mkdir(parents=True, exist_ok=True)
+    with PM_TEMP_LOCK:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        ACTIVE_PM_TEMP.add(work_dir)
     dst = work_dir / f"archive{suffix}"
     extract_dir = work_dir / "files"
     try:
@@ -3450,7 +3547,11 @@ def pm_archive(archive: UploadFile = File(...), authorization: str = Header(""))
                                    for s in bag_stats),
                 "bag_stats": bag_stats}
     finally:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        try:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        finally:
+            with PM_TEMP_LOCK:
+                ACTIVE_PM_TEMP.discard(work_dir)
 
 
 @app.post("/api/settings")
@@ -3606,6 +3707,13 @@ def history_save(req: HistorySyncReq):
 
 @app.post("/api/history/open/{hid}")
 def history_open(hid: str):
+    with FILE_OP_LOCK:
+        result = _history_open_impl(hid)
+    _flush_history_archive_cleanup()
+    return result
+
+
+def _history_open_impl(hid: str):
     global CURRENT_SESSION
     with HISTORY_LOCK:
         entries = load_history()
@@ -3769,6 +3877,11 @@ def history_open(hid: str):
 
 @app.post("/api/history/reprocess/{hid}")
 def history_reprocess(hid: str):
+    with FILE_OP_LOCK:
+        return _history_reprocess_impl(hid)
+
+
+def _history_reprocess_impl(hid: str):
     """保护已处理/已归档项，仅用当前线上模型后台重识未处理项。"""
     if studio_api.training_active():
         return {"ok": False, "error": "训练占用显卡中，请稍后"}
@@ -3798,14 +3911,19 @@ def history_reprocess(hid: str):
 @app.post("/api/history/delete/{hid}")
 def history_delete(hid: str):
     global CURRENT_SESSION
-    with HISTORY_LOCK:
-        entries = load_history()
+    with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK:
+        entries = load_history(strict=True)
+        deleted = [e for e in entries if e.get("id") == hid]
         left = [e for e in entries if e.get("id") != hid]
-        if len(left) != len(entries):
+        if deleted:
             save_history(left)
-    if CURRENT_SESSION and CURRENT_SESSION.get("id") == hid:
-        CURRENT_SESSION = None
-    return {"ok": True}
+            _queue_archive_cleanup(deleted)
+            DELETED_HISTORY_IDS.add(hid)
+        if CURRENT_SESSION and CURRENT_SESSION.get("id") == hid:
+            CURRENT_SESSION = None
+            DELETED_HISTORY_IDS.add(hid)
+        removed = _cleanup_history_archives(left)
+    return {"ok": True, "archive_dirs_removed": removed}
 
 
 @app.get("/api/fs/drives")
@@ -3952,7 +4070,9 @@ def job_resume(jid: str):
         time.sleep(0.1)
     if job.worker_running:
         return {"ok": False, "error": "任务仍在停止中，请稍后再试"}
-    with job.lock:
+    with JOBS_LOCK, job.lock:
+        if job.status == "running":
+            return {"ok": True, "job_id": jid}
         job.cancelled = False
         job.status = "running"
         job.phase = "processing"
@@ -3980,7 +4100,6 @@ def _make_thumb_from_src(iid, it, size):
         dst = _thumb_cache_path(it["path"], size)
         if dst.exists():
             return dst
-        tmp = THUMBS / f".{iid}_{size}.{uuid.uuid4().hex}.tmp"
         with Image.open(src) as raw:
             w, h = raw.size
             draft = 1
@@ -3994,8 +4113,7 @@ def _make_thumb_from_src(iid, it, size):
             im = ImageOps.exif_transpose(raw)
             im = (im if im is not None else raw).convert("RGB")
             im.thumbnail((size, size), Image.Resampling.BILINEAR)
-            im.save(tmp, format="JPEG", quality=88)
-        os.replace(tmp, dst)
+            atomic_cache_write(dst, lambda tmp: im.save(tmp, format="JPEG", quality=88))
         return dst
 
 
@@ -4033,10 +4151,10 @@ def thumb(iid: str, size: int = THUMB_SIZE):
             cache = _make_thumb_from_src(iid, it, THUMB_SIZE)
         except Exception:
             cache = None
-    if cache is None or not cache.exists():
+    if cache is None or not mark_cache_used(cache):
         # 旧数据只有 480 时兜底，避免历史条目裂图
         alt = THUMBS / f"{iid}_480.jpg"
-        if alt.exists():
+        if mark_cache_used(alt):
             return FileResponse(alt, media_type="image/jpeg")
         return HTMLResponse("thumb not ready", status_code=404)
     return FileResponse(cache, media_type="image/jpeg")
@@ -4052,11 +4170,11 @@ def full(iid: str):
     if not src.exists():
         return HTMLResponse("not found", status_code=404)
     cache = _thumb_cache_path(it["path"], "full")
-    if not cache.exists():
+    if not mark_cache_used(cache):
         try:
             im = load_rgb(src)
             im.thumbnail((3200, 3200), Image.Resampling.LANCZOS)
-            im.save(cache, quality=90)
+            atomic_cache_write(cache, lambda tmp: im.save(tmp, format="JPEG", quality=90))
         except Exception:
             return HTMLResponse("bad image", status_code=400)
     return FileResponse(cache, media_type="image/jpeg")
@@ -4468,7 +4586,8 @@ def _move_impl(req: MoveReq):
                         res["message"] = f"{res.get('message', '')}（负样本清单被占用，负副本已回滚）"
     if pending_inplace:
         # 原地压缩会覆盖原图，先备份；清单写失败时原图与原状态一起回滚
-        backup_dir = TMP / f"inplace_{uuid.uuid4().hex[:8]}"
+        backup_dir = RECOVERY / f"inplace_{uuid.uuid4().hex[:8]}"
+        rollback_failed = False
         active = []
         for p in pending_inplace:
             src = p["src"]
@@ -4568,8 +4687,9 @@ def _move_impl(req: MoveReq):
                         if bak is not None and bak.exists():
                             src.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(bak, src)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        rollback_failed = True
+                        print(f"inplace restore failed; backup retained at {bak}: {e}", flush=True)
                     if _pos_norm(str(dst)) != _pos_norm(str(src)):
                         try:
                             dst.unlink(missing_ok=True)
@@ -4588,7 +4708,8 @@ def _move_impl(req: MoveReq):
                     res = p.get("res")
                     if isinstance(res, dict):
                         res["ok"] = False
-                        res["message"] = f"清单被占用，已回滚本次保存：{err}"
+                        res["message"] = (f"清单被占用，部分原图恢复失败，备份在 {backup_dir}：{err}"
+                                          if rollback_failed else f"清单被占用，已回滚本次保存：{err}")
             else:
                 # 原地保存正样本时，同步处理红框新增/更新以及清空红框后的旧关联负副本清理
                 cur_neg = read_neg_manifest()
@@ -4726,7 +4847,8 @@ def _move_impl(req: MoveReq):
                                     res = p.get("res")
                                     if isinstance(res, dict):
                                         res["message"] = f"{res.get('message', '')}（已清理旧负样本副本）"
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        if not rollback_failed:
+            shutil.rmtree(backup_dir, ignore_errors=True)
     return {"ok": True, "results": out}
 
 
@@ -5031,6 +5153,7 @@ def clear():
     if job and job.status == "running":
         job.cancelled = True
     clear_items()
+    _flush_history_archive_cleanup()
     return {"ok": True}
 
 
@@ -5070,7 +5193,7 @@ STUDIO_CTX = {
 studio_api.register_studio(app, STUDIO_CTX)
 logs_api.register_logs(app, LOGS)
 
-samples_api.register_samples(app, {
+_purge_sample_trash = samples_api.register_samples(app, {
     # POS_ROOT / NEG_ROOT 可被设置页热切换，用 lambda 取当前值
     "pos_root": lambda: POS_ROOT,
     "neg_root": lambda: NEG_ROOT,
@@ -5167,6 +5290,102 @@ tasks_api.register_tasks(app, {
     "read_pos_manifest": read_pos_manifest,
     "read_neg_manifest": read_neg_manifest,
 })
+
+
+def _protected_work_cache_dirs():
+    """保留历史、当前卡片、撤销来源和已有草稿引用的受管目录。"""
+    bases = (TMP, UPLOAD, SPLIT_ROOT)
+    normalized = {base: Path(_draft_key(base)) for base in bases}
+    protected = {base: set() for base in bases}
+
+    def protect(raw):
+        if not raw:
+            return
+        path = Path(_draft_key(raw))
+        for base, key in normalized.items():
+            if path.is_relative_to(key):
+                rel = path.relative_to(key)
+                if rel.parts:
+                    protected[base].add(base / rel.parts[0])
+                break
+
+    def protect_items(items):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            protect(item.get("path"))
+            undo = item.get("undo")
+            if isinstance(undo, dict):
+                protect(undo.get("src_dir"))
+            split = item.get("split_undo")
+            if isinstance(split, dict):
+                for path in split.get("paths") or []:
+                    protect(path)
+
+    for entry in load_history(strict=True):
+        protect_items(entry.get("items") or ())
+    with ITEMS_LOCK:
+        protect_items(ITEMS.values())
+    for path in read_drafts(strict=True):
+        protect(path)
+
+    # 上传的压缩包原件由解压图片间接引用。
+    for batch in UPLOAD.iterdir():
+        if (batch in protected[UPLOAD] or not re.fullmatch(r"[0-9a-f]{32}", batch.name)
+                or not batch.is_dir() or batch.is_symlink() or batch.is_junction()):
+            continue
+        if any(p.suffix.lower() in ARCHIVE_EXTS and _archive_cache_dir(p) in protected[TMP]
+               for p in batch.iterdir() if p.is_file()):
+            protected[UPLOAD].add(batch)
+    return protected
+
+
+def _prune_work_sources():
+    with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK, DRAFT_LOCK:
+        if any(job.status == "running" or job.worker_running for job in JOBS.values()):
+            return []
+        protected = _protected_work_cache_dirs()
+        with PM_TEMP_LOCK:
+            active_pm = set(ACTIVE_PM_TEMP)
+        counts = [
+            prune_cache(TMP, r".+_[0-9a-f]{10}", max_age=DAY, max_bytes=12 * GIB,
+                        protected=protected[TMP], directories=True, markers=ARCHIVE_CACHE_MARKERS),
+            prune_cache(TMP, r"pm_[0-9a-f]{32}", max_age=DAY, protected=active_pm, directories=True),
+            prune_cache(UPLOAD, r"[0-9a-f]{32}", max_age=30 * DAY,
+                        protected=protected[UPLOAD], directories=True),
+            prune_cache(SPLIT_ROOT, r".+_[0-9a-f]{8}", max_age=30 * DAY,
+                        protected=protected[SPLIT_ROOT], directories=True),
+        ]
+        counts.extend(prune_compression_temps(p) for p in (POS_ROOT, NEG_ROOT)
+                      if p.resolve().is_relative_to(ROOT))
+        return counts
+
+
+def _maintain_work_caches():
+    counts = []
+    for root, limit in ((THUMBS, 2 * GIB), (WORK / "sample_thumbs", GIB // 2)):
+        counts.append(prune_cache(root, r"(?:p?[0-9a-f]{24,40})(?:_[a-z0-9]+)?\.jpg",
+                                  max_age=14 * DAY, max_bytes=limit))
+        counts.append(prune_cache(root, r"[.a-z0-9_-]+\.tmp", max_age=DAY))
+    counts.append(prune_cache(WORK, r"\.?(?:sample_dups_cache|health_img_cache)\.json\.[0-9a-f]+\.tmp",
+                              max_age=DAY))
+    counts.append(prune_cache(WORK, r"(?:sample_dups_cache|health_img_cache)\.json", max_age=30 * DAY))
+    counts.append(studio_api.prune_studio_uploads())
+    counts.extend(_prune_work_sources())
+    removed = sum(n for n, _ in counts)
+    if removed:
+        LOGS.add("tag", "system", "info", "已清理 Web 缓存",
+                 summary=f"清理 {removed} 个文件或目录 · 释放 {sum(b for _, b in counts) / 2**20:.1f} MiB")
+
+
+def _work_cache_worker(stopped):
+    while not stopped.is_set():
+        for maintenance in (_maintain_work_caches, _purge_sample_trash):
+            try:
+                maintenance()
+            except Exception as e:
+                print(f"web cache maintenance failed ({maintenance.__name__}): {e}", flush=True)
+        stopped.wait(900)
 
 
 if __name__ == "__main__":

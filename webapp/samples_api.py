@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageOps
 from pydantic import BaseModel
 
+from cache_maintenance import atomic_cache_write, mark_cache_used
 from trash_store import TrashStore
 
 _DUP_HOOKS = {}
@@ -298,6 +299,7 @@ def register_samples(app, ctx):
         return {"h": h, "t": t, "b": b, "fish": fish, "g": g}
 
     trash_store = TrashStore(webapp / "work" / "trash", db=state_db)
+    trash_actions_lock = threading.Lock()
 
     @contextmanager
     def _both_locks():
@@ -534,7 +536,7 @@ def register_samples(app, ctx):
         except OSError:
             return None
         out = thumb_dir / (key + ".jpg")
-        if out.is_file():
+        if mark_cache_used(out):
             return out
         try:
             thumb_dir.mkdir(parents=True, exist_ok=True)
@@ -550,7 +552,7 @@ def register_samples(app, ctx):
                 im.load()
                 im = ImageOps.exif_transpose(im)
                 im.thumbnail((960, 960))
-                im.convert("RGB").save(out, "JPEG", quality=86, optimize=True)
+                atomic_cache_write(out, lambda tmp: im.convert("RGB").save(tmp, "JPEG", quality=86, optimize=True))
             return out
         except Exception:
             return None
@@ -868,17 +870,20 @@ def register_samples(app, ctx):
         neg_snap = {}
         backup_files = []
         tx_id = ""
-        stage_dir = trash_store.root / f"_del_stage_{uuid.uuid4().hex[:8]}"
+        stage_dir = webapp / "work" / "recovery" / f"del_stage_{uuid.uuid4().hex[:8]}"
         staged_restore_pairs = []  # (orig_path, staged_path)
+        stage_restore_failed = False
 
         def _restore_staged(pairs):
+            nonlocal stage_restore_failed
             for orig_p, st_p in reversed(pairs):
                 try:
                     if st_p.is_file():
                         orig_p.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(str(st_p), str(orig_p))
-                except Exception:
-                    pass
+                except Exception as e:
+                    stage_restore_failed = True
+                    print(f"sample file restore failed; backup retained at {st_p}: {e}", flush=True)
 
         try:
             if kind == "pos":
@@ -1039,7 +1044,7 @@ def register_samples(app, ctx):
                                 trash_store.delete_tx(tx_id)
                             raise HTTPException(status_code=423, detail=f"清单被占用，已回滚删除并还原文件：{e}")
         finally:
-            if stage_dir.exists():
+            if stage_dir.exists() and not stage_restore_failed:
                 shutil.rmtree(str(stage_dir), ignore_errors=True)
         if removed or missing or failed_items:
             klbl = "正样本" if kind == "pos" else "负样本"
@@ -1404,7 +1409,7 @@ def register_samples(app, ctx):
         t0 = time.time()
         try:
             cache = {}
-            if dup_cache_file.exists():
+            if mark_cache_used(dup_cache_file):
                 try:
                     raw = json.loads(dup_cache_file.read_text(encoding="utf-8"))
                     if isinstance(raw, dict):
@@ -1499,8 +1504,8 @@ def register_samples(app, ctx):
 
             try:
                 dup_cache_file.parent.mkdir(parents=True, exist_ok=True)
-                dup_cache_file.write_text(
-                    json.dumps(new_cache, ensure_ascii=False), encoding="utf-8")
+                atomic_cache_write(dup_cache_file, lambda tmp: tmp.write_text(
+                    json.dumps(new_cache, ensure_ascii=False), encoding="utf-8"))
             except Exception:
                 pass
 
@@ -1900,19 +1905,20 @@ def register_samples(app, ctx):
 
     @app.post("/api/samples/trash/{tx_id}/restore")
     def samples_trash_restore(tx_id: str, req: RestoreReq = RestoreReq()):
-        res = trash_store.restore_tx(
-            tx_id=tx_id,
-            conflict_policy=req.conflict_policy,
-            pos_root=_root("pos"),
-            neg_root=_root("neg"),
-            read_pos=read_pos_manifest,
-            write_pos=write_pos_manifest,
-            read_neg=read_neg_manifest,
-            write_neg=write_neg_manifest,
-            pos_norm=pos_norm,
-            both_locks=_both_locks,
-            now_str=now_str,
-        )
+        with trash_actions_lock:
+            res = trash_store.restore_tx(
+                tx_id=tx_id,
+                conflict_policy=req.conflict_policy,
+                pos_root=_root("pos"),
+                neg_root=_root("neg"),
+                read_pos=read_pos_manifest,
+                write_pos=write_pos_manifest,
+                read_neg=read_neg_manifest,
+                write_neg=write_neg_manifest,
+                pos_norm=pos_norm,
+                both_locks=_both_locks,
+                now_str=now_str,
+            )
         if not res.get("ok"):
             return JSONResponse(status_code=int(res.get("status_code") or 400), content=res)
         add_log(
@@ -1927,14 +1933,16 @@ def register_samples(app, ctx):
 
     @app.delete("/api/samples/trash/{tx_id}")
     def samples_trash_delete(tx_id: str):
-        res = trash_store.delete_tx(tx_id)
+        with trash_actions_lock:
+            res = trash_store.delete_tx(tx_id)
         if not res.get("ok"):
             return JSONResponse(status_code=int(res.get("status_code") or 400), content=res)
         return res
 
     @app.post("/api/samples/trash/purge_expired")
     def samples_trash_purge_expired():
-        res = trash_store.purge_expired()
+        with trash_actions_lock:
+            res = trash_store.purge_expired()
         if res.get("purged_count"):
             add_log(
                 "samples", "sample_trash", "info",
@@ -1958,3 +1966,4 @@ def register_samples(app, ctx):
 
     _DUP_HOOKS["snapshot"] = _dup_snapshot
     _DUP_HOOKS["restart"] = samples_dups_scan
+    return samples_trash_purge_expired

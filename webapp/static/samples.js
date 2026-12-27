@@ -1102,7 +1102,7 @@
     byId("samplesBatchNeg").hidden = pos;
   }
 
-  function setKind(kind) {
+  function setKind(kind, search) {
     if (S.kind === kind) return;
     S.kind = kind;
     S.page = 1;
@@ -1115,7 +1115,7 @@
     resetFilters();
     syncKindUI();
     closeDetail();
-    searchSamples();
+    search();
   }
 
   function resetFilters() {
@@ -1260,13 +1260,11 @@
 
     byId("sdClose").addEventListener("click", closeDetail);
 
-    byId("samplesTabPos").addEventListener("click", () => setKind("pos"));
-    byId("samplesTabNeg").addEventListener("click", () => setKind("neg"));
-
-    byId("samplesSearchBtn").addEventListener("click", searchSamples);
-    bindSearchEnter(byId("samplesSearch"), searchSamples);
-    bindSearchEnter(byId("samplesFilterBar"), searchSamples);
-    byId("samplesFilterReset").addEventListener("click", () => { resetFilters(); searchSamples(); });
+    const search = bindFilterSearch(
+      [byId("samplesSearch"), byId("samplesFilterBar")], byId("samplesSearchBtn"), searchSamples);
+    byId("samplesTabPos").addEventListener("click", () => setKind("pos", search));
+    byId("samplesTabNeg").addEventListener("click", () => setKind("neg", search));
+    byId("samplesFilterReset").addEventListener("click", () => { resetFilters(); search(); });
 
     byId("samplesPrev").addEventListener("click", () => {
       if (S.page <= 1) return;
@@ -1458,7 +1456,7 @@
       S.page = 1;
       if (!showPage("samples", true, true)) return;
       syncKindUI();
-      searchSamples();
+      search();
     };
 
     if (location.pathname.startsWith("/samples")) {

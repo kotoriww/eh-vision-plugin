@@ -1373,14 +1373,21 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 .dup-item-thumb {
   position: relative;
+  width: 100%;
   aspect-ratio: 4 / 3;
+  height: auto;
+  flex-shrink: 0;
+  overflow: hidden;
   background: #05080c;
   cursor: pointer;
 }
 .dup-item-thumb img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -1390,6 +1397,7 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
   position: absolute;
   top: 6px;
   left: 6px;
+  z-index: 1;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 11px;
@@ -1401,6 +1409,7 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
   position: absolute;
   top: 6px;
   right: 6px;
+  z-index: 1;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 11px;
@@ -1414,6 +1423,7 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 .dup-item-name {
   color: #e2e8f0;
@@ -1456,6 +1466,10 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
 }
 .dup-anchor-zone {
   flex: 0 0 218px;
+  width: 218px;
+  min-width: 0;
+  max-width: 218px;
+  align-self: flex-start;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1513,7 +1527,8 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
 }
 .dup-item.anchor {
   border-color: rgba(56, 189, 248, .55);
-  flex: 1;
+  width: 100%;
+  flex: 0 0 auto;
 }
 .dup-item-sim.anchor {
   background: rgba(2, 132, 199, .92);
@@ -1522,7 +1537,11 @@ main { width: 84%; max-width: none; margin: 0 auto; padding: 16px 0 210px; }
 }
 @media (max-width: 760px) {
   .dup-compare-layout { flex-direction: column; }
-  .dup-anchor-zone { flex: none; }
+  .dup-anchor-zone {
+    flex: none;
+    width: min(100%, 260px);
+    max-width: 260px;
+  }
   .dup-compare-sep { flex: none; height: 22px; }
   .dup-compare-sep::before {
     top: 50%;

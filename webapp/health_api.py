@@ -34,6 +34,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
+from cache_maintenance import atomic_cache_write, mark_cache_used
+
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
 from PIL import Image
@@ -339,7 +341,7 @@ def _check_labels(kind: str, rel: str, abs_path: str, entry: dict):
 
 
 def _load_img_cache(cache_file: Optional[Path]) -> dict:
-    if cache_file is None or not cache_file.exists():
+    if cache_file is None or not mark_cache_used(cache_file):
         return {}
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -353,9 +355,8 @@ def _save_img_cache(cache_file: Optional[Path], cache: dict) -> None:
         return
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_file.with_name(f"{cache_file.name}.{uuid.uuid4().hex[:6]}.tmp")
-        tmp.write_text(json.dumps(cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, cache_file)
+        atomic_cache_write(cache_file, lambda tmp: tmp.write_text(
+            json.dumps(cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"))
     except Exception:
         pass
 

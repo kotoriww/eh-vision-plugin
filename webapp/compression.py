@@ -158,7 +158,7 @@ def _compress_to_dst(src: Path, dst: Path, threshold_mb, max_mb, inplace: bool):
                 "scale": round(scale / draft, 6),
                 "new_w": final_im.width, "new_h": final_im.height,
                 "old_w": ow, "old_h": oh}
-        tmp = dst.with_name(f".~cmp_{uuid.uuid4().hex[:8]}.jpg")
+        tmp = dst.with_name(f".~cmp_{uuid.uuid4().hex[:8]}.tmp")
         written = tmp.write_bytes(final)
         if written != len(final):
             raise RuntimeError("压缩文件写入不完整")

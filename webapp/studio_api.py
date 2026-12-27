@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 import classify_to_train1 as ct
 import pos_manifest as pm
+from cache_maintenance import DAY, atomic_cache_write, mark_cache_used, prune_cache
 from project_paths import LEGACY_WORK
 from experiments_store import (
     ExperimentsStore,
@@ -693,11 +694,19 @@ def _find_upload(uid: str):
         try:
             rp = p.resolve()
             rp.relative_to(updir)
-            if rp.is_file():
+            if rp.is_file() and mark_cache_used(rp):
                 return rp
         except ValueError:
             continue
     return None
+
+
+def prune_studio_uploads():
+    root = POOL / "uploads"
+    count, freed = prune_cache(root, r"[0-9a-f]{32}\.[a-z0-9]{1,8}", max_age=7 * DAY)
+    partial, partial_bytes = prune_cache(root, r"\.[0-9a-f]{32}\.[a-z0-9]{1,8}\.[0-9a-f]{32}\.tmp",
+                                        max_age=DAY)
+    return count + partial, freed + partial_bytes
 
 
 def _find_scan(ctx, iid: str):
@@ -1986,12 +1995,18 @@ def register_studio(app, ctx):
         updir = POOL / "uploads"
         updir.mkdir(parents=True, exist_ok=True)
         dst = updir / f"{uid}{suffix}"
-        with dst.open("wb") as f:
-            shutil.copyfileobj(file.file, f)
-        im = ctx["load_rgb"](dst)
+        def save(tmp):
+            with tmp.open("wb") as f:
+                shutil.copyfileobj(file.file, f)
+        try:
+            atomic_cache_write(dst, save)
+            im = ctx["load_rgb"](dst)
+            boxes = _detect(ctx, im)
+        except Exception:
+            dst.unlink(missing_ok=True)
+            raise
         return {"ok": True, "id": uid, "url": f"/api/studio/image/{uid}",
-                "width": im.width, "height": im.height,
-                "boxes": _detect(ctx, im)}
+                "width": im.width, "height": im.height, "boxes": boxes}
 
     @app.get("/api/studio/image/{uid}")
     def studio_image(uid: str):

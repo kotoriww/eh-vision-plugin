@@ -1835,14 +1835,15 @@ async function finishReprocessJob(d, expectedJobId = undefined, expectedSeq = un
 }
 
 async function deleteHistoryEntry(id) {
-  if (!(await window.ehConfirm("删除这条历史记录？", {
+  if (!(await window.ehConfirm("删除这条历史记录，并清理它引用的闲置解压缓存？", {
     title: "删除历史记录", tone: "danger", okText: "删除",
   }))) return;
   try {
-    await api(`/api/history/delete/${id}`, { method: "POST" });
+    const result = await api(`/api/history/delete/${id}`, { method: "POST" });
     const d = await api("/api/history");
     renderHistory(d.entries || []);
-    toast("已删除历史记录");
+    const count = result.archive_dirs_removed || 0;
+    toast(count ? `已删除历史记录，清理 ${count} 个解压目录` : "已删除历史记录");
   } catch (e) {
     toast(e.message, true);
   }
@@ -2389,12 +2390,31 @@ function scheduleFolderRefresh() {
   });
 }
 
-function bindSearchEnter(container, search) {
-  container.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || !e.target.matches("input, select")) return;
-    e.preventDefault();
-    search();
-  });
+function bindFilterSearch(containers, button, search) {
+  let timer;
+  const run = () => {
+    clearTimeout(timer);
+    return search();
+  };
+  const queueTextSearch = (e) => {
+    if (e.isComposing || !e.target.matches('input[type="text"], input:not([type])')) return;
+    clearTimeout(timer);
+    timer = setTimeout(run, 250);
+  };
+  button.addEventListener("click", run);
+  for (const container of containers) {
+    container.addEventListener("input", queueTextSearch);
+    container.addEventListener("compositionend", queueTextSearch);
+    container.addEventListener("change", (e) => {
+      if (e.target.matches('select, input[type="checkbox"]')) run();
+    });
+    container.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || !e.target.matches("input, select")) return;
+      e.preventDefault();
+      run();
+    });
+  }
+  return run;
 }
 
 function applyTagFilters() {
@@ -2419,9 +2439,9 @@ function applyTagFilters() {
   updateBulk();
 }
 
-function setFilter(mode) {
+function setFilter(mode, search) {
   state.filter = (mode === "all" || state.filter === mode) ? "" : mode;
-  applyTagFilters();
+  search();
   const scope = scopedCards(true);
   if (!isAnyFilterActive()) {
     toast(`共 ${scope.length} 张图片`);
@@ -3444,8 +3464,7 @@ async function init() {
   if ($("tfT")) fillAttrSelect($("tfT"), "t", ATTR_TEXT.all, { skip: true });
   if ($("tfB")) fillAttrSelect($("tfB"), "b", ATTR_TEXT.all, { skip: true });
   if ($("tfFish")) fillAttrSelect($("tfFish"), "fish", ATTR_TEXT.all, { skip: true });
-  $("tagSearchBtn").addEventListener("click", applyTagFilters);
-  bindSearchEnter($("tagFilterBar"), applyTagFilters);
+  const searchTag = bindFilterSearch([$("tagFilterBar")], $("tagSearchBtn"), applyTagFilters);
   if ($("tagFlatBtn")) {
     $("tagFlatBtn").addEventListener("click", () => {
       state.flat = !state.flat;
@@ -3463,19 +3482,19 @@ async function init() {
       for (const id of ["tfG", "tfHard", "tfDet"]) {
         if ($(id)) $(id).checked = false;
       }
-      applyTagFilters();
+      searchTag();
     });
   }
   $("bulkPos").addEventListener("click", () => bulkMove("auto"));
   if ($("bulkNeg")) $("bulkNeg").addEventListener("click", () => bulkMove("negative"));
-  $("selectTodoBtn").addEventListener("click", () => setFilter("todo"));
-  $("selectLowBtn").addEventListener("click", () => setFilter("low"));
-  $("selectMidBtn").addEventListener("click", () => setFilter("mid"));
-  $("selectMidHighBtn")?.addEventListener("click", () => setFilter("midhigh"));
-  $("selectConfBtn").addEventListener("click", () => setFilter("conf"));
-  $("selectSkipBtn").addEventListener("click", () => setFilter("skip"));
-  $("selectReviewBtn").addEventListener("click", () => setFilter("review"));
-  $("filterAllBtn").addEventListener("click", () => setFilter("all"));
+  $("selectTodoBtn").addEventListener("click", () => setFilter("todo", searchTag));
+  $("selectLowBtn").addEventListener("click", () => setFilter("low", searchTag));
+  $("selectMidBtn").addEventListener("click", () => setFilter("mid", searchTag));
+  $("selectMidHighBtn")?.addEventListener("click", () => setFilter("midhigh", searchTag));
+  $("selectConfBtn").addEventListener("click", () => setFilter("conf", searchTag));
+  $("selectSkipBtn").addEventListener("click", () => setFilter("skip", searchTag));
+  $("selectReviewBtn").addEventListener("click", () => setFilter("review", searchTag));
+  $("filterAllBtn").addEventListener("click", () => setFilter("all", searchTag));
   fillAttrSelect($("bulkH"), "h", ATTR_TEXT.keep, { skip: true, wood: true });
   fillAttrSelect($("bulkT"), "t", ATTR_TEXT.keep, { skip: true });
   fillAttrSelect($("bulkFish"), "fish", ATTR_TEXT.keep, { skip: true });
