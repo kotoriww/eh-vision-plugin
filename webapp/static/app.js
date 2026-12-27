@@ -452,6 +452,7 @@ async function forceStop() {
   try {
     const d = await api(`/api/job/${jid}/stop`, { method: "POST" });
     if (!d.ok) { toast(d.error || "停止失败", true); return; }
+    if (d.status !== "stopping") { toast("识别任务已结束"); return; }
   } catch (e) {
     toast("停止失败：" + e.message, true);
     return;
@@ -470,7 +471,7 @@ async function forceStop() {
   $("progressFill").classList.remove("indeterminate");
   $("progressFill").style.width = "0%";
   $("progress").hidden = true;
-  $("statusText").textContent = "已强制停止识别";
+  $("statusText").textContent = "已请求停止识别";
   if (isReprocess) {
     state.stoppedJob = null;
     $("resumeBtn").hidden = true;
@@ -478,7 +479,7 @@ async function forceStop() {
     state.stoppedJob = jid;
     $("resumeBtn").hidden = false;
   }
-  toast(isReprocess ? "已强制停止识别" : "已强制停止，可点击「恢复识别」继续");
+  toast(isReprocess ? "已请求停止识别" : "已请求停止，可点击「恢复识别」继续");
 }
 
 async function resumeJob() {
@@ -2749,28 +2750,31 @@ async function pollJob(jid = state.jobId, seq = state.jobSeq) {
   }
 }
 
-async function startJob(url, opts, text) {
+async function startJob(url, opts, text, waiting = text) {
   if (state.busy) { toast("正在识别中，请稍候…", true); return; }
-  resetView();
   const seq = state.jobSeq;
   setBusy(true);
-  progressStart(text);
-  $("statusText").textContent = text;
+  overlay(true, waiting);
+  let d;
   try {
-    const d = await api(url, opts);
-    if (seq !== state.jobSeq) return;
-    if (!d.ok) {
-      finishJob({ status: "error", error: d.error || "启动识别失败", warnings: [] }, undefined, seq);
-      return;
-    }
-    state.jobId = d.job_id;
-    state.offset = 0;
-    state.shownWarns = 0;
-    pollJob(d.job_id, seq);
+    d = await api(url, opts);
+    if (!d.ok) throw new Error(d.error || "启动识别失败");
   } catch (e) {
     if (seq !== state.jobSeq) return;
-    finishJob({ status: "error", error: e.message, warnings: [] }, undefined, seq);
+    overlay(false);
+    setBusy(false);
+    toast(e.message, true);
+    return;
   }
+  if (seq !== state.jobSeq) return;
+  overlay(false);
+  resetView();
+  state.jobId = d.job_id;
+  state.offset = 0;
+  state.shownWarns = 0;
+  progressStart(text);
+  $("statusText").textContent = text;
+  pollJob(d.job_id, state.jobSeq);
 }
 
 async function doScan() {
@@ -2787,32 +2791,10 @@ async function doUpload() {
   const input = $("fileInput");
   if (!input.files || !input.files.length) return;
   if (state.busy) { toast("正在识别中，请稍候…", true); return; }
-  resetView();
-  const seq = state.jobSeq;
-  setBusy(true);
-  overlay(true, "上传中…");
   const fd = new FormData();
   for (const f of input.files) fd.append("files", f);
   input.value = "";
-  try {
-    const d = await api("/api/upload", { method: "POST", body: fd });
-    if (seq !== state.jobSeq) return;
-    overlay(false);
-    if (!d.ok) {
-      finishJob({ status: "error", error: d.error || "上传失败", warnings: [] }, undefined, seq);
-      return;
-    }
-    state.jobId = d.job_id;
-    state.offset = 0;
-    state.shownWarns = 0;
-    progressStart("文件已上传，正在解压 / 收集…");
-    $("statusText").textContent = "文件已上传，开始识别";
-    pollJob(d.job_id, seq);
-  } catch (e) {
-    if (seq !== state.jobSeq) return;
-    overlay(false);
-    finishJob({ status: "error", error: e.message, warnings: [] }, undefined, seq);
-  }
+  await startJob("/api/upload", { method: "POST", body: fd }, "文件已上传，正在解压 / 收集…", "上传中…");
 }
 
 const FP_I18N = {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 import sys
 import tempfile
@@ -26,7 +26,7 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 def test_release_verification_and_legacy_report_display():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         pool = tmp / "pool"
         models = tmp / "models"
@@ -44,6 +44,7 @@ def test_release_verification_and_legacy_report_display():
         cand_pt.write_bytes(b"CAND_WEIGHTS_V1")
 
         store = es.ExperimentsStore(pool)
+        cleanup.callback(store.db.close)
         cfg = {
             "base": base_pt.name,
             "out": cand_pt.name,
@@ -115,7 +116,7 @@ def test_release_verification_and_legacy_report_display():
 
 
 def test_resume_explicit_binding_and_hyperparam_data_checks():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         pool = tmp / "pool"
         models = tmp / "models"
@@ -130,6 +131,7 @@ def test_resume_explicit_binding_and_hyperparam_data_checks():
         base_pt = models / "base_gate.pt"
         base_pt.write_bytes(b"BASE_GATE")
         store = es.ExperimentsStore(pool)
+        cleanup.callback(store.db.close)
 
         cfg1 = {"base": base_pt.name, "out": "gate_v1.pt", "epochs": 20, "lr": 1e-4, "batch": 16, "imgsz": 224}
         cfg2 = {"base": base_pt.name, "out": "gate_v2.pt", "epochs": 20, "lr": 5e-4, "batch": 16, "imgsz": 224}
@@ -174,7 +176,7 @@ def test_resume_explicit_binding_and_hyperparam_data_checks():
 
 
 def test_ckpt_binding_verifies_actual_file_and_handles_early_stop():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         pool = tmp / "pool"
         scan3 = tmp / "scan3"
@@ -192,6 +194,7 @@ def test_ckpt_binding_verifies_actual_file_and_handles_early_stop():
         base_pt = models / "base.pt"
         base_pt.write_bytes(b"BASE_WEIGHT")
         store = es.ExperimentsStore(pool)
+        cleanup.callback(store.db.close)
         ctx = {"scan3": scan3, "models": models, "root": tmp}
 
         with mock.patch.object(studio_api, "POOL", pool):
@@ -239,7 +242,7 @@ def test_ckpt_binding_verifies_actual_file_and_handles_early_stop():
 
 
 def test_resume_early_stop_preserves_binding_and_updated_ckpt_rebinds():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, ExitStack() as cleanup:
         tmp = Path(td)
         pool = tmp / "pool"
         scan3 = tmp / "scan3"
@@ -257,6 +260,7 @@ def test_resume_early_stop_preserves_binding_and_updated_ckpt_rebinds():
         base_pt = models / "base.pt"
         base_pt.write_bytes(b"BASE_WEIGHT")
         store = es.ExperimentsStore(pool)
+        cleanup.callback(store.db.close)
         ctx = {"scan3": scan3, "models": models, "root": tmp}
 
         with mock.patch.object(studio_api, "POOL", pool):

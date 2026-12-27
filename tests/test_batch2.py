@@ -33,7 +33,7 @@ def _now_str() -> str:
 
 
 def test_overwrite_restore_failure_rolls_back_target_and_manifests():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as cleanup:
         tmp = Path(td)
         pos_root = tmp / "pos"
         neg_root = tmp / "neg"
@@ -47,6 +47,7 @@ def test_overwrite_restore_failure_rolls_back_target_and_manifests():
         orig_pos.write_bytes(b"ORIGINAL_DELETED_POS")
         orig_neg.write_bytes(b"ORIGINAL_DELETED_NEG")
         store = TrashStore(trash_root)
+        cleanup.callback(store.db.close)
         tx_id = store.create_tx(
             op="delete",
             kind="pos",
@@ -108,7 +109,7 @@ def test_overwrite_restore_failure_rolls_back_target_and_manifests():
 
 
 def test_missing_backup_returns_409_and_skip_commits_remaining():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as cleanup:
         tmp = Path(td)
         pos_root = tmp / "pos"
         neg_root = tmp / "neg"
@@ -122,6 +123,7 @@ def test_missing_backup_returns_409_and_skip_commits_remaining():
         f2.write_bytes(b"LOST_IMG")
 
         store = TrashStore(trash_root)
+        cleanup.callback(store.db.close)
         tx_id = store.create_tx(
             op="delete",
             kind="pos",
@@ -200,7 +202,7 @@ def test_missing_backup_returns_409_and_skip_commits_remaining():
 
 
 def test_tx_json_write_failure_rolls_back_full_and_partial_restore():
-    with tempfile.TemporaryDirectory() as td:
+    with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as cleanup:
         tmp = Path(td)
         pos_root = tmp / "pos"
         neg_root = tmp / "neg"
@@ -208,6 +210,7 @@ def test_tx_json_write_failure_rolls_back_full_and_partial_restore():
         pos_root.mkdir()
         neg_root.mkdir()
         store = TrashStore(trash_root)
+        cleanup.callback(store.db.close)
 
         # ---- 场景 A：完整恢复写 tx.json 失败 -> 完整回滚文件与清单 ----
         f_full = pos_root / "full.jpg"

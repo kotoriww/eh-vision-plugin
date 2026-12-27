@@ -26,14 +26,18 @@ BACKUP_MODELS_DIR = WORK / "studio_output" / "models"
 def active_names():
     try:
         d = json.loads((MODELS / "active_models.json").read_text(encoding="utf-8"))
-        return {str(v) for v in d.values() if v}
-    except Exception:
-        return set()
+    except (OSError, ValueError) as e:
+        raise RuntimeError("无法读取现役权重配置，已跳过权重清理") from e
+    if not isinstance(d, dict) or any(
+            not isinstance(d.get(k), str) or not (MODELS / d[k]).is_file()
+            for k in ("det", "gate", "attr")):
+        raise RuntimeError("现役权重配置缺少有效权重，已跳过权重清理")
+    return {Path(d[k]).name for k in ("det", "gate", "attr")}
 
 
-def protected_names():
+def protected_names(active):
     """保护现役权重、验证通过待热更新的候选权重以及最近一次回滚备份指针。"""
-    names = active_names()
+    names = set(active)
     try:
         for ep in EVAL_DIR.glob("*.json"):
             try:
@@ -60,8 +64,10 @@ def protected_names():
 
 
 def prune_models(keep=KEEP, dry_run=False):
+    if keep < 0:
+        raise ValueError("保留数量不能小于 0")
     active = active_names()
-    protected = protected_names()
+    protected = protected_names(active)
     kept, deleted = {}, []
     for fam, pat in FAMILIES.items():
         files = [p for p in MODELS.iterdir()

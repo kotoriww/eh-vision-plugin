@@ -101,7 +101,9 @@ sub get_tags {
     }
 
     my $json = eval { $res->json };
-    unless ( ref $json eq "HASH" && $json->{ok} ) {
+    unless ( ref $json eq "HASH" && $json->{ok}
+        && ( !defined $json->{tags} || ref $json->{tags} eq "ARRAY" )
+        && ( !defined $json->{hits} || ref $json->{hits} eq "HASH" ) ) {
         die "EH Web 返回格式异常。\n";
     }
 

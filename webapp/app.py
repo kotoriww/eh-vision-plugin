@@ -945,13 +945,13 @@ def collect_folder(path: str, progress=None, should_stop=None):
     root = Path(path)
     if not root.exists() or not root.is_dir():
         raise RuntimeError("文件夹不存在")
-    work_prefix = str(WORK.resolve()).lower()
+    work_root = WORK.resolve()
     entries, archives = [], []
     found = 0
     for dirpath, dirnames, filenames in os.walk(path):
         if should_stop and should_stop():
             return [], []
-        if dirpath.lower().startswith(work_prefix):
+        if Path(os.path.abspath(dirpath)).is_relative_to(work_root):
             dirnames[:] = []
             continue
         for fn in filenames:
@@ -1055,6 +1055,7 @@ class Job:
     def __init__(self, mode: str):
         self.id = uuid.uuid4().hex
         self.mode = mode
+        self.session_id = (CURRENT_SESSION or {}).get("id")
         self.phase = "collecting"
         self.total = 0
         self.found = 0
@@ -1130,13 +1131,11 @@ def create_job(mode: str):
     global CURRENT_JOB
     job = Job(mode)
     with JOBS_LOCK:
-        if CURRENT_JOB and CURRENT_JOB.status == "running":
-            CURRENT_JOB.cancelled = True
         JOBS[job.id] = job
         CURRENT_JOB = job
         if len(JOBS) > 6:
             for jid, j in list(JOBS.items()):
-                if j.status != "running":
+                if j.status != "running" and not j.worker_running:
                     JOBS.pop(jid, None); break
     return job
 
@@ -1262,14 +1261,8 @@ def _history_item_processed(si):
         if _rel_key(p, POS_ROOT) or _rel_key(p, NEG_ROOT):
             return True
         d = _find_draft(_draft_index(), p)
-        if d:
-            try:
-                st = p.stat()
-                if (int(d.get("mtime_ns", -1)) == st.st_mtime_ns
-                        and int(d.get("size", -1)) == st.st_size):
-                    return True
-            except OSError:
-                pass
+        if d and _draft_matches_image(d, p):
+            return True
     adj = si.get("adjust") or {}
     if adj:
         h = str(adj.get("h") or "")
@@ -2383,8 +2376,7 @@ def plan_person_crops(im, persons, poses, shoe_boxes):
 
 def _scan_job_running():
     with JOBS_LOCK:
-        job = CURRENT_JOB
-    return bool(job and job.status == "running")
+        return _scan_workers_active()
 
 
 def _clamp_box(box, im):
@@ -3075,7 +3067,7 @@ def _write_drafts_db(data):
         print(f"draft db write failed: {e}", flush=True)
 
 
-def _write_draft_deltas_db(upserts, deletes):
+def _write_draft_deltas_db(upserts, deletes, *, strict=False):
     try:
         with STATE_DB.transaction() as conn:
             if deletes:
@@ -3090,16 +3082,22 @@ def _write_draft_deltas_db(upserts, deletes):
                     ],
                 )
     except Exception as e:
+        if strict:
+            raise
         print(f"draft delta db write failed: {e}", flush=True)
+
+
+def _publish_drafts(snapshot):
+    global _DRAFT_LATEST, _DRAFT_VERSION
+    with _DRAFT_LATEST_LOCK:
+        _DRAFT_LATEST = snapshot
+        _DRAFT_VERSION += 1
 
 
 def write_drafts(data, upserts=None, deletes=None):
     """草稿先更新内存快照，增量或全量落盘到 SQLite。"""
-    global _DRAFT_LATEST, _DRAFT_VERSION
     snapshot = copy.deepcopy(data)
-    with _DRAFT_LATEST_LOCK:
-        _DRAFT_LATEST = snapshot
-        _DRAFT_VERSION += 1
+    _publish_drafts(snapshot)
     if upserts is not None or deletes is not None:
         u_copy = [(k, copy.deepcopy(v)) for k, v in (upserts or ())] 
         d_copy = list(deletes or ())
@@ -3168,6 +3166,24 @@ def _find_draft(idx, p):
     return None
 
 
+def _image_digest(path):
+    with path.open("rb") as image:
+        return hashlib.file_digest(image, "sha256").hexdigest()
+
+
+def _draft_matches_image(draft, path):
+    try:
+        st = path.stat()
+        if int(draft.get("size", -1)) != st.st_size:
+            return False
+        digest = draft.get("content_sha256")
+        if digest:
+            return digest == _image_digest(path)
+        return int(draft.get("mtime_ns", -1)) == st.st_mtime_ns
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def _draft_index():
     with _DRAFT_LATEST_LOCK:
         ver = _DRAFT_VERSION
@@ -3200,14 +3216,7 @@ def apply_draft_overlay(batch):
         # 先查是否有草稿，避免为每个条目都 stat 源文件；
         # SMB 历史动辄上千张，逐张 stat 会带来几十秒的网络往返。
         d = _find_draft(idx, p)
-        if not d:
-            continue
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        if int(d.get("mtime_ns", -1)) != st.st_mtime_ns or \
-                int(d.get("size", -1)) != st.st_size:
+        if not d or not _draft_matches_image(d, p):
             continue
         res["orig_boxes"] = _round_boxes(res.get("boxes"))
         res["orig_neg_boxes"] = _round_boxes(res.get("neg_boxes"))
@@ -3702,7 +3711,7 @@ def _history_open_impl(hid: str):
     entry = next((e for e in entries if e.get("id") == hid), None)
     if not entry:
         return {"ok": False, "error": "历史记录不存在"}
-    if CURRENT_JOB and CURRENT_JOB.status == "running":
+    if _scan_job_running():
         return {"ok": False, "error": "正在识别中，请稍后再打开历史"}
     clear_items()
     out = []
@@ -3987,6 +3996,8 @@ def scan(req: ScanReq):
     if not p.exists() or not p.is_dir():
         return {"ok": False, "error": "文件夹不存在"}
     with FILE_OP_LOCK:
+        if _scan_job_running():
+            return {"ok": False, "error": "上一批识别尚未结束，请稍后再试"}
         begin_session("folder", req.path, p.name)
         job = create_job("scan")
         job.retry_params = {"mode": "scan", "path": req.path}
@@ -3999,7 +4010,11 @@ def scan(req: ScanReq):
 def upload(files: List[UploadFile] = File(...)):
     if studio_api.training_active():
         return {"ok": False, "error": "训练占用显卡中，请稍后"}
+    if not files:
+        return {"ok": False, "error": "请先选择要上传的文件"}
     with FILE_OP_LOCK:
+        if _scan_job_running():
+            return {"ok": False, "error": "上一批识别尚未结束，请稍后再试"}
         saved = []
         for uf in files:
             name = safe_name(uf.filename or "upload")
@@ -4031,19 +4046,22 @@ def job_status(jid: str, after: int = 0):
 
 @app.post("/api/job/{jid}/stop")
 def job_stop(jid: str):
-    """强制停止识别：立即标记取消，后台线程在下一批检查后退出。"""
+    """请求取消，实际结束状态由后台线程写入。"""
     with JOBS_LOCK:
         job = JOBS.get(jid)
-    if not job:
-        return {"ok": False, "error": "任务不存在或已过期"}
-    job.cancelled = True
-    job.finish()
-    return {"ok": True}
+        if not job:
+            return {"ok": False, "error": "任务不存在或已过期"}
+        with job.lock:
+            if job.status == "running":
+                job.cancelled = True
+                return {"ok": True, "status": "stopping"}
+            return {"ok": True, "status": job.status}
 
 
 @app.post("/api/job/{jid}/resume")
 def job_resume(jid: str):
     """恢复被强制停止的识别：保留已有结果，从断点继续跑剩余条目。"""
+    global CURRENT_JOB
     if studio_api.training_active():
         return {"ok": False, "error": "训练占用显卡中，请稍后"}
     with JOBS_LOCK:
@@ -4052,23 +4070,26 @@ def job_resume(jid: str):
         return {"ok": False, "error": "任务不存在或已过期"}
     if job.mode not in ("scan", "upload"):
         return {"ok": False, "error": "该任务不支持恢复"}
-    if job.status == "running":
+    if job.status == "running" and not job.cancelled:
         return {"ok": True, "job_id": jid}
-    if job.status != "cancelled":
+    if not job.cancelled:
         return {"ok": False, "error": "任务未处于可恢复状态"}
     if not job.items and not job.total:
         return {"ok": False, "error": "该任务尚未产生识别进度，请重新扫描"}
     # 等待上一轮工作线程真正退出，避免两个线程同时处理同一批
-    deadline = time.time() + 10.0
-    while job.worker_running and time.time() < deadline:
+    deadline = time.monotonic() + 10.0
+    while job.worker_running and time.monotonic() < deadline:
         time.sleep(0.1)
     if job.worker_running:
         return {"ok": False, "error": "任务仍在停止中，请稍后再试"}
-    with JOBS_LOCK, job.lock:
-        if JOBS.get(jid) is not job:
-            return {"ok": False, "error": "任务不存在或已过期"}
+    with FILE_OP_LOCK, JOBS_LOCK, job.lock:
+        if (JOBS.get(jid) is not job or not CURRENT_SESSION
+                or CURRENT_SESSION.get("id") != job.session_id):
+            return {"ok": False, "error": "打标台已切换批次，请重新扫描或打开原历史"}
         if job.status == "running":
             return {"ok": True, "job_id": jid}
+        if job.status != "cancelled" or _scan_workers_active():
+            return {"ok": False, "error": "上一批尚未结束或任务无法恢复"}
         job.cancelled = False
         job.status = "running"
         job.phase = "processing"
@@ -4076,6 +4097,7 @@ def job_resume(jid: str):
         job.t0 = time.time()
         job.elapsed = 0.0
         job.worker_running = True
+        CURRENT_JOB = job
     threading.Thread(target=run_resume_job, args=(job,), daemon=True).start()
     return {"ok": True, "job_id": jid}
 
@@ -5144,11 +5166,19 @@ def _undo_impl(req: UndoReq):
 
 @app.post("/api/clear")
 def clear():
-    with JOBS_LOCK:
-        job = CURRENT_JOB
-    if job and job.status == "running":
-        job.cancelled = True
-    clear_items()
+    global CURRENT_SESSION
+    with FILE_OP_LOCK:
+        with JOBS_LOCK:
+            job = CURRENT_JOB
+            if job and job.status == "running":
+                job.cancelled = True
+        deadline = time.monotonic() + 5.0
+        while _scan_job_running() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if _scan_job_running():
+            return {"ok": False, "error": "已请求停止，识别线程退出后可清空打标台"}
+        clear_items()
+        CURRENT_SESSION = None
     _flush_history_cache_cleanup()
     return {"ok": True}
 
@@ -5156,11 +5186,6 @@ def clear():
 def _items_snapshot():
     with ITEMS_LOCK:
         return list(ITEMS.values())
-
-
-def _is_job_running():
-    with JOBS_LOCK:
-        return bool(CURRENT_JOB and CURRENT_JOB.status == "running")
 
 
 STUDIO_CTX = {
@@ -5179,7 +5204,7 @@ STUDIO_CTX = {
     "load_rgb": load_rgb,
     "get_pipe": lambda: PIPE,
     "reload_pipe": _reload_pipe,
-    "is_job_running": _is_job_running,
+    "is_job_running": _scan_job_running,
     "iter_items": _items_snapshot,
     "venv_python": ROOT / ".venv" / "Scripts" / "python.exe",
     "append_pos_entries": append_pos_entries,
@@ -5219,7 +5244,7 @@ health_api.register_health(app, {
     "read_neg_manifest": read_neg_manifest,
     "split_file": lambda: studio_api.SPLIT_FILE,
     "is_training_active": studio_api.training_active,
-    "is_job_running": _is_job_running,
+    "is_job_running": _scan_job_running,
     "now_str": _now_str,
     "add_log": LOGS.add,
 })
@@ -5268,7 +5293,7 @@ def _cancel_scan_task(task_id: str):
                 break
         time.sleep(0.1)
     with job.lock:
-        still_running = (job.status == "running")
+        still_running = job.status == "running" or job.worker_running
     if still_running:
         raise HTTPException(status_code=500, detail="已发送停止指令，但识别线程尚未确认退出，请稍后重试")
     return {"ok": True, "task_id": target_jid, "status": "stopped", "message": "识别任务已确认停止"}
@@ -5288,8 +5313,57 @@ tasks_api.register_tasks(app, {
 })
 
 
+def _preserve_archive_drafts(protected_dirs, tmp_key):
+    """回收解压图前将仍有效的旧草稿改为按图片内容匹配。"""
+    if not TMP.is_dir():
+        return
+    idle_dirs = {cache for cache in TMP.iterdir()
+                 if cache not in protected_dirs and re.fullmatch(ARCHIVE_CACHE_PATTERN, cache.name, re.I)
+                 and cache.is_dir() and not cache.is_symlink() and not cache.is_junction()
+                 and any((cache / marker).is_file() for marker in ARCHIVE_CACHE_MARKERS)}
+    if not idle_dirs:
+        return
+    data = read_drafts(strict=True)
+    upserts = []
+    for raw, draft in data.items():
+        if draft.get("content_sha256"):
+            continue
+        path = Path(_draft_key(raw))
+        if not path.is_relative_to(tmp_key):
+            continue
+        rel = path.relative_to(tmp_key)
+        if len(rel.parts) < 2:
+            continue
+        cache = TMP / rel.parts[0]
+        if cache not in idle_dirs:
+            continue
+        image = TMP / rel
+        try:
+            if not image.resolve().is_relative_to(cache):
+                continue
+            st = image.stat()
+            if int(draft.get("mtime_ns", -1)) != st.st_mtime_ns or int(draft.get("size", -1)) != st.st_size:
+                continue
+            digest = _image_digest(image)
+            current = image.stat()
+            if (current.st_size, current.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+                protected_dirs.add(cache)
+                continue
+        except (FileNotFoundError, TypeError, ValueError):
+            continue
+        except OSError:
+            protected_dirs.add(cache)
+            continue
+        draft["content_sha256"] = digest
+        upserts.append((raw, draft))
+    if upserts:
+        # 与待写草稿顺序落盘，再允许删除旧的解压文件。
+        DRAFT_IO_POOL.submit(_write_draft_deltas_db, upserts, (), strict=True).result()
+        _publish_drafts(data)
+
+
 def _protected_work_cache_dirs(entries):
-    """收集历史、当前卡片、撤销来源和解压图草稿引用的缓存。"""
+    """收集历史、当前卡片和撤销来源仍在使用的缓存。"""
     normalized = {base: Path(_draft_key(base)) for base in (TMP, UPLOAD, SPLIT_ROOT)}
     protected = {base: set() for base in (TMP, UPLOAD, SPLIT_ROOT, THUMBS)}
 
@@ -5344,14 +5418,7 @@ def _protected_work_cache_dirs(entries):
             if any(p.suffix.lower() in ARCHIVE_EXTS and _archive_cache_dir(p) in protected[TMP]
                    for p in batch.iterdir() if p.is_file()):
                 protected[UPLOAD].add(batch)
-    # 解压图草稿继续保留其缓存，上传暂存和拆分图随所属历史回收。
-    for raw in read_drafts(strict=True):
-        path = Path(_draft_key(raw))
-        if not path.is_relative_to(normalized[TMP]):
-            continue
-        rel = path.relative_to(normalized[TMP])
-        if rel.parts:
-            protected[TMP].add(TMP / rel.parts[0])
+    _preserve_archive_drafts(protected[TMP], normalized[TMP])
     return protected
 
 

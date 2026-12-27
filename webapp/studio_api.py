@@ -152,6 +152,33 @@ def _active_names(ctx):
     return act
 
 
+def _apply_active_models(ctx, models):
+    """原子替换当前配置，加载失败时恢复原文件。"""
+    path = ctx["models"] / "active_models.json"
+    try:
+        previous = path.read_bytes() if path.exists() else None
+        if previous is not None:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            (POOL / "models" / f"active_{stamp}.json").write_bytes(previous)
+        content = json.dumps(models, ensure_ascii=False, indent=1)
+        atomic_cache_write(path, lambda tmp: tmp.write_text(content, encoding="utf-8"))
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"写入权重配置失败：{e}") from e
+    try:
+        ctx["reload_pipe"]()
+    except Exception as e:
+        try:
+            if previous is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_cache_write(path, lambda tmp: tmp.write_bytes(previous))
+            ctx["reload_pipe"]()
+        except Exception as rollback_error:
+            raise HTTPException(status_code=500,
+                                detail=f"加载新权重失败：{e}；恢复原权重失败：{rollback_error}") from e
+        raise HTTPException(status_code=500, detail=f"加载新权重失败，已恢复原权重：{e}") from e
+
+
 def _next_version_name(models_dir, base_name):
     """按 vN 自增生成下一个权重名，去掉 _unverified/_ftN 等后缀，避开已存在文件。"""
     stem = Path(str(base_name or "")).stem
@@ -2607,26 +2634,7 @@ def register_studio(app, ctx):
             )
             act = dict(old_act)
             act[req.target] = out.name
-            af = ctx["models"] / "active_models.json"
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            try:
-                if af.exists():
-                    shutil.copy2(af, POOL / "models" / f"active_{ts}.json")
-                af.write_text(json.dumps(act, ensure_ascii=False, indent=1),
-                              encoding="utf-8")
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"写入权重指针失败: {e}")
-            try:
-                ctx["reload_pipe"]()
-            except Exception as e:
-                # 新权重加载失败：回滚指针并恢复旧权重，避免重启后仍指向坏模型
-                try:
-                    af.write_text(json.dumps(old_act, ensure_ascii=False, indent=1),
-                                  encoding="utf-8")
-                    ctx["reload_pipe"]()
-                except Exception:
-                    pass
-                raise HTTPException(status_code=500, detail=f"热重载失败，已回滚: {e}")
+            _apply_active_models(ctx, act)
             rel_rec = EXP_STORE.record_release(
                 target=req.target,
                 prev_model=old_act.get(req.target) or UNKNOWN,
@@ -2718,23 +2726,7 @@ def register_studio(app, ctx):
             old_act = _active_names(ctx)
             act = dict(old_act)
             act[target] = target_model
-            af = ctx["models"] / "active_models.json"
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            try:
-                if af.exists():
-                    shutil.copy2(af, POOL / "models" / f"active_{ts}.json")
-                af.write_text(json.dumps(act, ensure_ascii=False, indent=1), encoding="utf-8")
-            except Exception as e:
-                raise HTTPException(status_code=500, detail=f"写入权重指针失败: {e}")
-            try:
-                ctx["reload_pipe"]()
-            except Exception as e:
-                try:
-                    af.write_text(json.dumps(old_act, ensure_ascii=False, indent=1), encoding="utf-8")
-                    ctx["reload_pipe"]()
-                except Exception:
-                    pass
-                raise HTTPException(status_code=500, detail=f"回滚重载失败，已恢复原权重: {e}")
+            _apply_active_models(ctx, act)
             new_rel = EXP_STORE.record_release(
                 target=target,
                 prev_model=old_act.get(target) or UNKNOWN,

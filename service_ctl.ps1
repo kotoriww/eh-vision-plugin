@@ -68,10 +68,13 @@ function Test-OurProcess([int]$ProcessId, $Config) {
         $p = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
         if (-not $p) { return $false }
         $cmd = [string]$p.CommandLine
-        if ($cmd -and ($cmd -like "*$($Config.Script)*" -or
-                       $cmd -like "*webapp*app.py*")) {
-            return $true
-        }
+        $fullScript = [regex]::Escape((Join-Path $Root $Config.Script))
+        if ($cmd -match ('(?:^|\s)"?' + $fullScript + '"?(?:\s|$)')) { return $true }
+        # Older launchers passed a relative script path to the project's Python.
+        $relativeScript = [regex]::Escape($Config.Script)
+        $projectPrefix = $Root.TrimEnd('\') + '\'
+        return ([string]$p.ExecutablePath).StartsWith($projectPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+               $cmd -match ('(?:^|\s)"?' + $relativeScript + '"?(?:\s|$)')
     } catch {}
     return $false
 }

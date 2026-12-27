@@ -199,7 +199,7 @@ def test_preview_cancel_fill_missing_rebuild_and_history():
 
             # 2) 健康检查只读发现 val_missing_entry，且不改动切分文件
             before_bytes = split_file.read_bytes()
-            hc_before = health_api.run_health_check(
+            hc_before = health_api.run_health_check_sync(
                 pos_root=pos_root, neg_root=neg_root, split_file=split_file, content_mode="tiered",
             )
             missing_issues = [i for i in hc_before["issues"] if i["issue_type"] == "val_missing_entry"]
@@ -238,7 +238,7 @@ def test_preview_cancel_fill_missing_rebuild_and_history():
             assert train_pos.isdisjoint(v3["pos_val"]) and len(train_pos) == 16
             assert train_neg.isdisjoint(v3["neg_val"]) and len(train_neg) == 17
             # 健康检查复检：缺失条目清零且无路径重叠
-            hc_after = health_api.run_health_check(
+            hc_after = health_api.run_health_check_sync(
                 pos_root=pos_root, neg_root=neg_root, split_file=split_file, content_mode="tiered",
             )
             assert [i for i in hc_after["issues"] if i["issue_type"] in ("val_missing_entry", "val_path_overlap")] == []
