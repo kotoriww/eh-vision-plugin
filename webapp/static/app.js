@@ -37,6 +37,54 @@ function fillAttrSelect(sel, field, emptyText = ATTR_TEXT.none, opts = {}) {
   if (field === "h" && wood) add(d.wood, d.wood);
 }
 
+/* ===== 框数量筛选统一数据源与匹配逻辑：打标台与样本管理共用 ===== */
+const BOX_FILTER_CFG = {
+  pos: { prefix: "正", noneText: "无正框", anyText: "包含正框", plusAt: 3 },
+  neg: { prefix: "负", noneText: "无负框", anyText: "包含负框", plusAt: 2 },
+};
+
+function fillBoxCountSelect(sel, kind, opts = {}) {
+  if (!sel) return;
+  const cfg = BOX_FILTER_CFG[kind] || BOX_FILTER_CFG.pos;
+  const cur = sel.value;
+  const hasMax = opts.max !== undefined && opts.max !== null;
+  const curNum = /^\d+$/.test(cur) ? Number(cur) : 0;
+  const top = hasMax ? Math.max(0, Number(opts.max) || 0, curNum) : 0;
+  const plusVal = cfg.plusAt + "+";
+  sel.dataset.boxKind = kind;
+  sel.innerHTML = "";
+  const add = (value, text) => {
+    const op = document.createElement("option");
+    op.value = value;
+    op.textContent = text;
+    sel.appendChild(op);
+  };
+  add("", ATTR_TEXT.all);
+  add("any", cfg.anyText);
+  add("0", cfg.noneText);
+  if (hasMax) {
+    for (let i = 1; i <= top; i++) add(String(i), cfg.prefix + i);
+    if (top >= cfg.plusAt || cur === plusVal) add(plusVal, cfg.prefix + plusVal);
+  } else {
+    for (let i = 1; i < cfg.plusAt; i++) add(String(i), cfg.prefix + i);
+    add(plusVal, cfg.prefix + plusVal);
+  }
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+}
+
+function matchBoxCountFilter(count, spec) {
+  const v = String(spec || "").trim();
+  if (!v) return true;
+  const n = Number(count) || 0;
+  if (v === "any") return n >= 1;
+  if (v.endsWith("+")) {
+    const min = Number(v.slice(0, -1));
+    return Number.isFinite(min) ? n >= min : true;
+  }
+  const exact = Number(v);
+  return Number.isFinite(exact) ? n === exact : true;
+}
+
 function tagsToC(tags) {
   // 历史记录里的鞋型可能是 “一字带+鱼嘴” 这种组合串，先拆开再匹配
   const arr = (tags || []).slice(2)
@@ -196,7 +244,7 @@ const state = {
   filter: "",
   searchMatches: null,
   flat: false,
-  tagFilter: { q: "", h: "", t: "", b: "", g: false, fish: "", hard: false, det: false, boxes: "" },
+  tagFilter: { q: "", h: "", t: "", b: "", g: false, fish: "", hard: false, det: false, boxes: "", negBoxes: "" },
   folders: [], folderPath: "",
   stoppedJob: null,
 };
@@ -1835,15 +1883,25 @@ async function finishReprocessJob(d, expectedJobId = undefined, expectedSeq = un
 }
 
 async function deleteHistoryEntry(id) {
-  if (!(await window.ehConfirm("删除这条历史记录，并清理它引用的闲置解压缓存？", {
+  if (!(await window.ehConfirm("删除这条历史记录并清理闲置的上传文件、解压缓存、拆分图和缩略图？如果打标台打开了这条记录，也会关闭这批图片。", {
     title: "删除历史记录", tone: "danger", okText: "删除",
   }))) return;
   try {
     const result = await api(`/api/history/delete/${id}`, { method: "POST" });
+    if (!result.ok) { toast(result.error || "删除失败", true); return; }
+    if (result.workspace_cleared) {
+      resetView();
+      $("statusText").textContent = "就绪";
+    }
     const d = await api("/api/history");
     renderHistory(d.entries || []);
-    const count = result.archive_dirs_removed || 0;
-    toast(count ? `已删除历史记录，清理 ${count} 个解压目录` : "已删除历史记录");
+    const cleaned = [
+      [result.archive_dirs_removed, "解压目录"],
+      [result.upload_dirs_removed, "上传目录"],
+      [result.split_dirs_removed, "拆分目录"],
+      [result.thumbnails_removed, "缩略图"],
+    ].filter(([count]) => count).map(([count, label]) => `${count} 个${label}`);
+    toast(cleaned.length ? `已删除历史记录，清理 ${cleaned.join("、")}` : "已删除历史记录");
   } catch (e) {
     toast(e.message, true);
   }
@@ -1945,15 +2003,8 @@ function cardMatchesTagFilter(st) {
   }
   if (f.hard && !a.hard) return false;
   if (f.det && !a.det) return false;
-  if (f.boxes !== "") {
-    if (f.boxes === "3+") { if (a.boxes < 3) return false; }
-    else if (a.boxes !== Number(f.boxes)) return false;
-  }
-  if ((f.negBoxes || "") !== "") {
-    if (f.negBoxes === "any") { if (a.negBoxes < 1) return false; }
-    else if (f.negBoxes === "2+") { if (a.negBoxes < 2) return false; }
-    else if (a.negBoxes !== Number(f.negBoxes)) return false;
-  }
+  if (!matchBoxCountFilter(a.boxes, f.boxes)) return false;
+  if (!matchBoxCountFilter(a.negBoxes, f.negBoxes)) return false;
   return true;
 }
 
@@ -3464,6 +3515,8 @@ async function init() {
   if ($("tfT")) fillAttrSelect($("tfT"), "t", ATTR_TEXT.all, { skip: true });
   if ($("tfB")) fillAttrSelect($("tfB"), "b", ATTR_TEXT.all, { skip: true });
   if ($("tfFish")) fillAttrSelect($("tfFish"), "fish", ATTR_TEXT.all, { skip: true });
+  if ($("tfBoxes")) fillBoxCountSelect($("tfBoxes"), "pos");
+  if ($("tfNegBoxes")) fillBoxCountSelect($("tfNegBoxes"), "neg");
   const searchTag = bindFilterSearch([$("tagFilterBar")], $("tagSearchBtn"), applyTagFilters);
   if ($("tagFlatBtn")) {
     $("tagFlatBtn").addEventListener("click", () => {

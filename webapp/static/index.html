@@ -101,24 +101,8 @@
       <label class="sf">鱼嘴<select id="tfFish"></select></label>
       <label class="sf-check"><input type="checkbox" id="tfHard">人工标签</label>
       <label class="sf-check"><input type="checkbox" id="tfDet">人工画框</label>
-      <label class="sf">正框数量
-        <select id="tfBoxes">
-          <option value="">全部</option>
-          <option value="0">正0</option>
-          <option value="1">正1</option>
-          <option value="2">正2</option>
-          <option value="3+">正3+</option>
-        </select>
-      </label>
-      <label class="sf">负框数量
-        <select id="tfNegBoxes">
-          <option value="">全部</option>
-          <option value="0">无负框</option>
-          <option value="any">有负框</option>
-          <option value="1">负1</option>
-          <option value="2+">负2+</option>
-        </select>
-      </label>
+      <label class="sf">正框数量<select id="tfBoxes"></select></label>
+      <label class="sf">负框数量<select id="tfNegBoxes"></select></label>
     </span>
     <button id="tagFilterReset" class="btn ghost small" type="button">重置筛选</button>
   </section>
@@ -576,16 +560,8 @@
         <input id="sfPath" class="path samples-path" placeholder="按路径筛选（包含）" spellcheck="false">
         <label class="sf-check"><input type="checkbox" id="sfNegHard">人工标签</label>
       </span>
-      <label class="sf"><span id="sfBoxesLabel">正框数量</span><select id="sfBoxes"><option value="">全部</option></select></label>
-      <label id="sfNegBoxesWrap" class="sf">关联负框
-        <select id="sfNegBoxes">
-          <option value="">全部</option>
-          <option value="0">无负框</option>
-          <option value="any">有负框</option>
-          <option value="1">负1</option>
-          <option value="2+">负2+</option>
-        </select>
-      </label>
+      <label class="sf"><span id="sfBoxesLabel">正框数量</span><select id="sfBoxes"></select></label>
+      <label id="sfNegBoxesWrap" class="sf">关联负框<select id="sfNegBoxes"></select></label>
       <button id="samplesFilterReset" class="btn ghost small">重置筛选</button>
     </div>
 
@@ -997,9 +973,9 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=2026122705"></script>
+<script src="/static/app.js?v=2026122802"></script>
 <script src="/static/studio.js?v=2026122701"></script>
-<script src="/static/samples.js?v=2026122702"></script>
+<script src="/static/samples.js?v=2026122703"></script>
 <script src="/static/logs.js?v=2026122505"></script>
 <script src="/static/health.js?v=2026122506"></script>
 <script src="/static/trash.js?v=2026122505"></script>

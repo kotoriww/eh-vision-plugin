@@ -76,14 +76,16 @@ def prune_cache(root: Path, pattern: str, *, max_age: float, max_bytes=None,
             if path in protected or entry.is_symlink() or entry.is_junction():
                 continue
             try:
-                st = entry.stat(follow_symlinks=False)
                 if directories and entry.is_dir(follow_symlinks=False):
                     if markers and not any((path / name).is_file() for name in markers):
                         continue
-                    if max_bytes is None and now - st.st_mtime < max_age:
+                    # Windows directory entries can carry an older write time than Path.stat().
+                    st = path.stat(follow_symlinks=False)
+                    if max_age > 0 and max_bytes is None and now - st.st_mtime < max_age:
                         continue
                     size = _tree_bytes(path)
                 elif not directories and entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
                     size = st.st_size
                 else:
                     continue
@@ -96,7 +98,7 @@ def prune_cache(root: Path, pattern: str, *, max_age: float, max_bytes=None,
     for modified, modified_ns, size, path in sorted(candidates):
         age = now - modified
         over_limit = max_bytes is not None and total > max_bytes and age >= 900
-        if age < max_age and not over_limit:
+        if max_age > 0 and age < max_age and not over_limit:
             continue
         # 目录由调用方的工作区/事务锁保护，长时间删除不阻塞缩略图读写。
         with nullcontext() if directories else _CACHE_IO_LOCK:

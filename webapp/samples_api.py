@@ -131,6 +131,19 @@ def _to_bool(v):
     return None
 
 
+def _match_box_count(count: int, spec: str) -> bool:
+    v = (spec or "").strip()
+    if not v:
+        return True
+    if v == "any":
+        return count >= 1
+    if v.endswith("+"):
+        low = _to_int(v[:-1])
+        return True if low is None else count >= low
+    exact = _to_int(v)
+    return True if exact is None else count == exact
+
+
 def _safe_path(root: Path, rel: str) -> Path:
     """把清单相对路径解析到 root 之内，拒绝绝对路径与 ../ 穿越。"""
     rel = str(rel or "").replace("\\", "/").strip()
@@ -339,7 +352,7 @@ def register_samples(app, ctx):
             "fish": _to_int(fish), "g": _to_int(g),
             "hard": _to_bool(hard), "det_hard": _to_bool(det_hard),
             "reason": (reason or "").strip(), "path": (path or "").strip(),
-            "boxes": _to_int(boxes),
+            "boxes": (boxes or "").strip(),
             "neg_boxes": (neg_boxes or "").strip(),
         }
         rows = [] if saved_rels is None else [(rel, data[rel]) for rel in saved_rels if rel in data]
@@ -347,21 +360,12 @@ def register_samples(app, ctx):
             low = rel.lower()
             if flt["q"] and flt["q"].lower() not in low:
                 continue
-            if flt["boxes"] is not None and len(e.get("boxes") or []) != flt["boxes"]:
+            if flt["boxes"] and not _match_box_count(len(e.get("boxes") or []), flt["boxes"]):
                 continue
             if kind == "pos" and flt["neg_boxes"]:
                 nc = len(neg_linked_map.get(pos_norm(rel)) or [])
-                nb = flt["neg_boxes"]
-                if nb == "any":
-                    if nc < 1:
-                        continue
-                elif nb == "2+":
-                    if nc < 2:
-                        continue
-                else:
-                    ni = _to_int(nb)
-                    if ni is not None and nc != ni:
-                        continue
+                if not _match_box_count(nc, flt["neg_boxes"]):
+                    continue
             attr = e.get("attr_dict") or {}
             if kind == "pos":
                 # 木履不参与“跳过特征”(-1)筛选：木履本身无跟高/透明/鞋型/鱼嘴
@@ -528,14 +532,16 @@ def register_samples(app, ctx):
             "pos_total": pos_total, "neg_total": neg_total,
         }
 
+    def _thumb_path(p: Path, st):
+        key = hashlib.sha1(("v3|" + str(p).lower() + str(st.st_mtime_ns)
+                            + str(st.st_size)).encode("utf-8")).hexdigest()
+        return thumb_dir / (key + ".jpg")
+
     def _thumb(p: Path):
         try:
-            st = p.stat()
-            key = hashlib.sha1(("v3|" + str(p).lower() + str(st.st_mtime_ns)
-                                + str(st.st_size)).encode("utf-8")).hexdigest()
+            out = _thumb_path(p, p.stat())
         except OSError:
             return None
-        out = thumb_dir / (key + ".jpg")
         if mark_cache_used(out):
             return out
         try:
@@ -1043,6 +1049,11 @@ def register_samples(app, ctx):
                             if tx_id:
                                 trash_store.delete_tx(tx_id)
                             raise HTTPException(status_code=423, detail=f"清单被占用，已回滚删除并还原文件：{e}")
+            for original, staged in staged_restore_pairs:
+                try:
+                    _thumb_path(original, staged.stat()).unlink(missing_ok=True)
+                except OSError:
+                    pass
         finally:
             if stage_dir.exists() and not stage_restore_failed:
                 shutil.rmtree(str(stage_dir), ignore_errors=True)

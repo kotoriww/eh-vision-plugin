@@ -63,6 +63,7 @@ UPLOAD = WORK / "uploads"
 TMP = WORK / "tmp"
 THUMBS = WORK / "thumbs"
 RECOVERY = WORK / "recovery"
+IDLE_IMAGE_CACHE_AGE = 3 * DAY
 PM_TEMP_LOCK = threading.Lock()
 ACTIVE_PM_TEMP = set()
 for d in (UPLOAD, TMP, THUMBS):
@@ -232,7 +233,7 @@ _start_pipe_warmup(PIPE)
 MODEL_NAME = f"{_ACTIVE0['det']} + {_ACTIVE0['gate']} + {_ACTIVE0['attr']}"
 
 ARCHIVE_EXTS = {".zip", ".rar", ".7z"}
-MAX_ITEMS = 5000
+MAX_ITEMS = 20_000
 BATCH = 12
 ITEMS = {}
 ITEMS_LOCK = threading.Lock()
@@ -580,6 +581,7 @@ def remove_pos_keys(keys):
 
 
 ARCHIVE_VERSION = "v2"
+ARCHIVE_CACHE_PATTERN = r".+_[0-9a-f]{10}"
 ARCHIVE_CACHE_MARKERS = (".archive_cache", ".extract_meta_v4.json", f".extracted_{ARCHIVE_VERSION}")
 
 
@@ -1162,10 +1164,10 @@ def history_summary(e):
             "label": e.get("label", ""), "total": len(items), "moved": moved}
 
 
-def begin_session(kind: str, source: str, label: str):
+def begin_session(kind: str, source: str, label: str, *, upload_dirs=()):
     global CURRENT_SESSION
     CURRENT_SESSION = {"id": uuid.uuid4().hex, "kind": kind,
-                       "source": source, "label": label}
+                       "source": source, "label": label, "upload_dirs": list(upload_dirs)}
 
 
 def _split_c(val):
@@ -1312,67 +1314,42 @@ def _dedupe_history_items(items):
 
 HIST_SAVE_Q = queue.Queue(maxsize=1)
 DELETED_HISTORY_IDS = set()
-PENDING_ARCHIVE_CLEANUP = set()
+HISTORY_CLEANUP_PENDING = threading.Event()
 
 
-def _history_archive_dirs(items):
-    dirs = set()
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        undo = item.get("undo")
-        src_dir = undo.get("src_dir") if isinstance(undo, dict) else None
-        for raw in (item.get("path"), src_dir):
-            if not raw:
-                continue
-            try:
-                rel = Path(os.path.abspath(raw)).relative_to(TMP)
-            except (TypeError, ValueError, OSError):
-                continue
-            if rel.parts and re.fullmatch(r".+_[0-9a-f]{10}", rel.parts[0], re.I):
-                dirs.add(TMP / rel.parts[0])
-    return dirs
+def _scan_workers_active():
+    return any(job.status == "running" or job.worker_running for job in JOBS.values())
 
 
-def _queue_archive_cleanup(entries):
-    for entry in entries:
-        PENDING_ARCHIVE_CLEANUP.update(_history_archive_dirs(entry.get("items") or ()))
+def _prune_history_caches(protected, *, max_age):
+    return {
+        "archive_dirs_removed": prune_cache(TMP, ARCHIVE_CACHE_PATTERN, max_age=0,
+                                            protected=protected[TMP], directories=True,
+                                            markers=ARCHIVE_CACHE_MARKERS),
+        "upload_dirs_removed": prune_cache(UPLOAD, r"[0-9a-f]{32}", max_age=max_age,
+                                           protected=protected[UPLOAD], directories=True),
+        "split_dirs_removed": prune_cache(SPLIT_ROOT, r".+_[0-9a-f]{8}", max_age=max_age,
+                                          protected=protected[SPLIT_ROOT], directories=True),
+        "thumbnails_removed": prune_cache(THUMBS, r"(?:p?[0-9a-f]{24,40})(?:_[a-z0-9]+)?\.jpg",
+                                          max_age=max_age, max_bytes=2 * GIB,
+                                          protected=protected[THUMBS]),
+    }
 
 
-def _cleanup_history_archives(entries):
-    """在文件操作、识别任务和历史锁内，只清理已无引用的解压缓存。"""
-    if not PENDING_ARCHIVE_CLEANUP or any(j.status == "running" or j.worker_running for j in JOBS.values()):
-        return 0
-    tmp = TMP.resolve()
-    if tmp != TMP:
-        return 0
-    in_use = set()
-    for entry in entries:
-        in_use.update(_history_archive_dirs(entry.get("items") or ()))
-    with ITEMS_LOCK:
-        in_use.update(_history_archive_dirs(ITEMS.values()))
-    removed = 0
-    for cache in PENDING_ARCHIVE_CLEANUP - in_use:
-        try:
-            if (cache.parent == tmp and cache.resolve() == cache
-                    and not cache.is_symlink() and not cache.is_junction()
-                    and any((cache / marker).is_file() for marker in ARCHIVE_CACHE_MARKERS)):
-                shutil.rmtree(cache)
-                removed += 1
-        except (OSError, RuntimeError) as e:
-            print(f"history archive cleanup failed: {e}", flush=True)
-            continue
-        PENDING_ARCHIVE_CLEANUP.discard(cache)
-    return removed
-
-
-def _flush_history_archive_cleanup():
-    if PENDING_ARCHIVE_CLEANUP:
-        try:
-            with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK:
-                _cleanup_history_archives(load_history(strict=True))
-        except Exception as e:
-            print(f"history archive cleanup failed: {e}", flush=True)
+def _flush_history_cache_cleanup():
+    if not HISTORY_CLEANUP_PENDING.is_set():
+        return {}
+    try:
+        with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK, DRAFT_LOCK:
+            if not HISTORY_CLEANUP_PENDING.is_set() or _scan_workers_active() or HIST_SAVE_Q.unfinished_tasks:
+                return {}
+            protected = _protected_work_cache_dirs(load_history(strict=True))
+            removed = _prune_history_caches(protected, max_age=0)
+            HISTORY_CLEANUP_PENDING.clear()
+            return {kind: count for kind, (count, _) in removed.items()}
+    except Exception as e:
+        print(f"history cache cleanup failed: {e}", flush=True)
+        return {}
 
 
 def _history_writer():
@@ -1391,12 +1368,13 @@ def _history_writer():
                 else:
                     entries.insert(0, job)
                 save_history(entries[:MAX_HISTORY])
-                _queue_archive_cleanup(entries[MAX_HISTORY:])
-            _flush_history_archive_cleanup()
+                if len(entries) > MAX_HISTORY:
+                    HISTORY_CLEANUP_PENDING.set()
         except Exception:
             pass
         finally:
             HIST_SAVE_Q.task_done()
+            _flush_history_cache_cleanup()
 
 
 threading.Thread(target=_history_writer, daemon=True,
@@ -1407,25 +1385,29 @@ def _queue_history_write(session, items):
     """把一次历史写入排入单槽队列；新快照直接顶掉尚未落盘的旧快照。"""
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     with HISTORY_LOCK:
+        if session["id"] in DELETED_HISTORY_IDS:
+            return
         entries = load_history()
         idx = next((i for i, e in enumerate(entries)
                     if e.get("id") == session["id"]), -1)
         t = entries[idx].get("time", now) if idx >= 0 else now
-    job = {"id": session["id"], "time": t,
-           "kind": session.get("kind", "folder"),
-           "source": session.get("source", ""),
-           "label": session.get("label", ""),
-           "items": items}
-    while True:
-        try:
-            HIST_SAVE_Q.put_nowait(job)
-            return
-        except queue.Full:
+        job = {"id": session["id"], "time": t,
+               "kind": session.get("kind", "folder"),
+               "source": session.get("source", ""),
+               "label": session.get("label", ""),
+               "items": items}
+        if session.get("upload_dirs"):
+            job["upload_dirs"] = session["upload_dirs"]
+        while True:
             try:
-                HIST_SAVE_Q.get_nowait()
-                HIST_SAVE_Q.task_done()
-            except queue.Empty:
-                pass
+                HIST_SAVE_Q.put_nowait(job)
+                return
+            except queue.Full:
+                try:
+                    HIST_SAVE_Q.get_nowait()
+                    HIST_SAVE_Q.task_done()
+                except queue.Empty:
+                    pass
 
 
 def sync_history(adjustments=None, selected=None):
@@ -1526,7 +1508,7 @@ def run_reprocess_job(job, hid, todo):
                  summary=str(e), details=[str(e)])
     finally:
         job.worker_running = False
-        _flush_history_archive_cleanup()
+        _flush_history_cache_cleanup()
 
 
 def _sort_items_by_bag(items):
@@ -1670,7 +1652,7 @@ def run_scan_job(job: Job, path: str):
         _log_scan_job(job, path, str(e))
     finally:
         job.worker_running = False
-        _flush_history_archive_cleanup()
+        _flush_history_cache_cleanup()
 
 
 def run_resume_job(job: Job):
@@ -1702,7 +1684,7 @@ def run_resume_job(job: Job):
         _log_scan_job(job, "恢复识别", str(e))
     finally:
         job.worker_running = False
-        _flush_history_archive_cleanup()
+        _flush_history_cache_cleanup()
 
 
 def run_upload_job(job: Job, saved):
@@ -1759,7 +1741,7 @@ def run_upload_job(job: Job, saved):
         _log_scan_job(job, src_label, str(e))
     finally:
         job.worker_running = False
-        _flush_history_archive_cleanup()
+        _flush_history_cache_cleanup()
 
 
 LOAD_CHUNK = 12
@@ -3709,7 +3691,7 @@ def history_save(req: HistorySyncReq):
 def history_open(hid: str):
     with FILE_OP_LOCK:
         result = _history_open_impl(hid)
-    _flush_history_archive_cleanup()
+    _flush_history_cache_cleanup()
     return result
 
 
@@ -3869,7 +3851,8 @@ def _history_open_impl(hid: str):
     apply_draft_overlay(out)
     CURRENT_SESSION = {"id": entry.get("id"), "kind": entry.get("kind", "folder"),
                        "source": entry.get("source", ""),
-                       "label": entry.get("label", "")}
+                       "label": entry.get("label", ""),
+                       "upload_dirs": entry.get("upload_dirs") or []}
     return {"ok": True, "entry": history_summary(entry),
             "source": entry.get("source", ""), "label": entry.get("label", ""),
             "items": out}
@@ -3910,20 +3893,28 @@ def _history_reprocess_impl(hid: str):
 
 @app.post("/api/history/delete/{hid}")
 def history_delete(hid: str):
-    global CURRENT_SESSION
+    global CURRENT_JOB, CURRENT_SESSION
     with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK:
+        workspace_cleared = bool(CURRENT_SESSION and CURRENT_SESSION.get("id") == hid)
+        if workspace_cleared and _scan_workers_active():
+            return {"ok": False, "error": "请等待识别任务结束后再删除当前历史"}
         entries = load_history(strict=True)
-        deleted = [e for e in entries if e.get("id") == hid]
         left = [e for e in entries if e.get("id") != hid]
+        deleted = len(left) != len(entries)
         if deleted:
             save_history(left)
-            _queue_archive_cleanup(deleted)
-            DELETED_HISTORY_IDS.add(hid)
-        if CURRENT_SESSION and CURRENT_SESSION.get("id") == hid:
+        if workspace_cleared:
+            clear_items()
             CURRENT_SESSION = None
+            if CURRENT_JOB and CURRENT_JOB.mode in ("scan", "upload"):
+                JOBS.pop(CURRENT_JOB.id, None)
+                CURRENT_JOB = None
+        if deleted or workspace_cleared:
             DELETED_HISTORY_IDS.add(hid)
-        removed = _cleanup_history_archives(left)
-    return {"ok": True, "archive_dirs_removed": removed}
+        # 重复删除也重试清理，处理先前删除后留下的缓存。
+        HISTORY_CLEANUP_PENDING.set()
+    removed = _flush_history_cache_cleanup()
+    return {"ok": True, "workspace_cleared": workspace_cleared, **removed}
 
 
 @app.get("/api/fs/drives")
@@ -3995,10 +3986,11 @@ def scan(req: ScanReq):
     p = Path(req.path)
     if not p.exists() or not p.is_dir():
         return {"ok": False, "error": "文件夹不存在"}
-    begin_session("folder", req.path, p.name)
-    job = create_job("scan")
-    job.retry_params = {"mode": "scan", "path": req.path}
-    job.worker_running = True
+    with FILE_OP_LOCK:
+        begin_session("folder", req.path, p.name)
+        job = create_job("scan")
+        job.retry_params = {"mode": "scan", "path": req.path}
+        job.worker_running = True
     threading.Thread(target=run_scan_job, args=(job, req.path), daemon=True).start()
     return {"ok": True, "job_id": job.id}
 
@@ -4007,21 +3999,23 @@ def scan(req: ScanReq):
 def upload(files: List[UploadFile] = File(...)):
     if studio_api.training_active():
         return {"ok": False, "error": "训练占用显卡中，请稍后"}
-    saved = []
-    for uf in files:
-        name = safe_name(uf.filename or "upload")
-        d = UPLOAD / uuid.uuid4().hex
-        d.mkdir(parents=True, exist_ok=True)
-        dst = unique_path(d, name)
-        with dst.open("wb") as f:
-            shutil.copyfileobj(uf.file, f)
-        saved.append(dst)
-    job = create_job("upload")
-    job.retry_params = {"mode": "upload"}
-    job.worker_running = True
-    names = [x.name for x in saved]
-    label = names[0] if len(names) == 1 else f"{names[0]} 等 {len(names)} 个文件"
-    begin_session("upload", "", label)
+    with FILE_OP_LOCK:
+        saved = []
+        for uf in files:
+            name = safe_name(uf.filename or "upload")
+            d = UPLOAD / uuid.uuid4().hex
+            d.mkdir(parents=True, exist_ok=True)
+            dst = unique_path(d, name)
+            with dst.open("wb") as f:
+                shutil.copyfileobj(uf.file, f)
+            saved.append(dst)
+        label = saved[0].name
+        if len(saved) > 1:
+            label += f" 等 {len(saved)} 个文件"
+        begin_session("upload", "", label, upload_dirs=(p.parent.name for p in saved))
+        job = create_job("upload")
+        job.retry_params = {"mode": "upload"}
+        job.worker_running = True
     threading.Thread(target=run_upload_job, args=(job, saved), daemon=True).start()
     return {"ok": True, "job_id": job.id}
 
@@ -4071,6 +4065,8 @@ def job_resume(jid: str):
     if job.worker_running:
         return {"ok": False, "error": "任务仍在停止中，请稍后再试"}
     with JOBS_LOCK, job.lock:
+        if JOBS.get(jid) is not job:
+            return {"ok": False, "error": "任务不存在或已过期"}
         if job.status == "running":
             return {"ok": True, "job_id": jid}
         job.cancelled = False
@@ -5153,7 +5149,7 @@ def clear():
     if job and job.status == "running":
         job.cancelled = True
     clear_items()
-    _flush_history_archive_cleanup()
+    _flush_history_cache_cleanup()
     return {"ok": True}
 
 
@@ -5292,11 +5288,10 @@ tasks_api.register_tasks(app, {
 })
 
 
-def _protected_work_cache_dirs():
-    """保留历史、当前卡片、撤销来源和已有草稿引用的受管目录。"""
-    bases = (TMP, UPLOAD, SPLIT_ROOT)
-    normalized = {base: Path(_draft_key(base)) for base in bases}
-    protected = {base: set() for base in bases}
+def _protected_work_cache_dirs(entries):
+    """收集历史、当前卡片、撤销来源和解压图草稿引用的缓存。"""
+    normalized = {base: Path(_draft_key(base)) for base in (TMP, UPLOAD, SPLIT_ROOT)}
+    protected = {base: set() for base in (TMP, UPLOAD, SPLIT_ROOT, THUMBS)}
 
     def protect(raw):
         if not raw:
@@ -5313,7 +5308,12 @@ def _protected_work_cache_dirs():
         for item in items:
             if not isinstance(item, dict):
                 continue
-            protect(item.get("path"))
+            path = item.get("path")
+            protect(path)
+            if path:
+                protected[THUMBS].update(_thumb_cache_path(path, size) for size in (THUMB_SIZE, 480, "full"))
+            if item.get("id"):
+                protected[THUMBS].add(THUMBS / f"{item['id']}_480.jpg")
             undo = item.get("undo")
             if isinstance(undo, dict):
                 protect(undo.get("src_dir"))
@@ -5322,50 +5322,61 @@ def _protected_work_cache_dirs():
                 for path in split.get("paths") or []:
                     protect(path)
 
-    for entry in load_history(strict=True):
+    def protect_uploads(entry):
+        for name in entry.get("upload_dirs") or ():
+            if isinstance(name, str) and re.fullmatch(r"[0-9a-f]{32}", name):
+                protected[UPLOAD].add(UPLOAD / name)
+
+    for entry in entries:
+        protect_uploads(entry)
         protect_items(entry.get("items") or ())
     with ITEMS_LOCK:
+        if ITEMS:
+            protect_uploads(CURRENT_SESSION or {})
         protect_items(ITEMS.values())
-    for path in read_drafts(strict=True):
-        protect(path)
 
-    # 上传的压缩包原件由解压图片间接引用。
-    for batch in UPLOAD.iterdir():
-        if (batch in protected[UPLOAD] or not re.fullmatch(r"[0-9a-f]{32}", batch.name)
-                or not batch.is_dir() or batch.is_symlink() or batch.is_junction()):
+    # 兼容尚未记录上传目录的旧历史，通过解压图反查压缩包原件。
+    if protected[TMP]:
+        for batch in UPLOAD.iterdir():
+            if (batch in protected[UPLOAD] or not re.fullmatch(r"[0-9a-f]{32}", batch.name)
+                    or not batch.is_dir() or batch.is_symlink() or batch.is_junction()):
+                continue
+            if any(p.suffix.lower() in ARCHIVE_EXTS and _archive_cache_dir(p) in protected[TMP]
+                   for p in batch.iterdir() if p.is_file()):
+                protected[UPLOAD].add(batch)
+    # 解压图草稿继续保留其缓存，上传暂存和拆分图随所属历史回收。
+    for raw in read_drafts(strict=True):
+        path = Path(_draft_key(raw))
+        if not path.is_relative_to(normalized[TMP]):
             continue
-        if any(p.suffix.lower() in ARCHIVE_EXTS and _archive_cache_dir(p) in protected[TMP]
-               for p in batch.iterdir() if p.is_file()):
-            protected[UPLOAD].add(batch)
+        rel = path.relative_to(normalized[TMP])
+        if rel.parts:
+            protected[TMP].add(TMP / rel.parts[0])
     return protected
 
 
 def _prune_work_sources():
     with FILE_OP_LOCK, JOBS_LOCK, HISTORY_LOCK, DRAFT_LOCK:
-        if any(job.status == "running" or job.worker_running for job in JOBS.values()):
+        if _scan_workers_active() or HIST_SAVE_Q.unfinished_tasks:
             return []
-        protected = _protected_work_cache_dirs()
+        protected = _protected_work_cache_dirs(load_history(strict=True))
         with PM_TEMP_LOCK:
             active_pm = set(ACTIVE_PM_TEMP)
-        counts = [
-            prune_cache(TMP, r".+_[0-9a-f]{10}", max_age=DAY, max_bytes=12 * GIB,
-                        protected=protected[TMP], directories=True, markers=ARCHIVE_CACHE_MARKERS),
-            prune_cache(TMP, r"pm_[0-9a-f]{32}", max_age=DAY, protected=active_pm, directories=True),
-            prune_cache(UPLOAD, r"[0-9a-f]{32}", max_age=30 * DAY,
-                        protected=protected[UPLOAD], directories=True),
-            prune_cache(SPLIT_ROOT, r".+_[0-9a-f]{8}", max_age=30 * DAY,
-                        protected=protected[SPLIT_ROOT], directories=True),
-        ]
+        max_age = 0 if HISTORY_CLEANUP_PENDING.is_set() else IDLE_IMAGE_CACHE_AGE
+        counts = list(_prune_history_caches(protected, max_age=max_age).values())
+        HISTORY_CLEANUP_PENDING.clear()
+        counts.append(prune_cache(TMP, r"pm_[0-9a-f]{32}", max_age=DAY,
+                                  protected=active_pm, directories=True))
         counts.extend(prune_compression_temps(p) for p in (POS_ROOT, NEG_ROOT)
                       if p.resolve().is_relative_to(ROOT))
         return counts
 
 
 def _maintain_work_caches():
-    counts = []
-    for root, limit in ((THUMBS, 2 * GIB), (WORK / "sample_thumbs", GIB // 2)):
-        counts.append(prune_cache(root, r"(?:p?[0-9a-f]{24,40})(?:_[a-z0-9]+)?\.jpg",
-                                  max_age=14 * DAY, max_bytes=limit))
+    sample_thumbs = WORK / "sample_thumbs"
+    counts = [prune_cache(sample_thumbs, r"[0-9a-f]{40}\.jpg", max_age=IDLE_IMAGE_CACHE_AGE,
+                          max_bytes=GIB // 2)]
+    for root in (THUMBS, sample_thumbs):
         counts.append(prune_cache(root, r"[.a-z0-9_-]+\.tmp", max_age=DAY))
     counts.append(prune_cache(WORK, r"\.?(?:sample_dups_cache|health_img_cache)\.json\.[0-9a-f]+\.tmp",
                               max_age=DAY))

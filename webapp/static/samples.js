@@ -196,25 +196,11 @@
   }
 
   function syncBoxOptions(max) {
-    const sel = byId("sfBoxes");
-    const cur = sel.value;
-    const top = Math.max(0, Number(max) || 0, Number(cur) || 0);
-    const prefix = S.kind === "neg" ? "负" : "正";
     const lab = byId("sfBoxesLabel");
     if (lab) lab.textContent = S.kind === "neg" ? "负框数量" : "正框数量";
     const negWrap = byId("sfNegBoxesWrap");
     if (negWrap) negWrap.hidden = S.kind !== "pos";
-    sel.innerHTML = "";
-    const all = document.createElement("option");
-    all.value = ""; all.textContent = "全部";
-    sel.appendChild(all);
-    for (let i = 0; i <= top; i++) {
-      const op = document.createElement("option");
-      op.value = String(i);
-      op.textContent = prefix + i;
-      sel.appendChild(op);
-    }
-    if (cur !== "" && Number(cur) <= top) sel.value = cur;
+    fillBoxCountSelect(byId("sfBoxes"), S.kind, { max });
   }
 
   function drawBoxes(view) {
@@ -1100,6 +1086,14 @@
     byId("samplesNegFilters").hidden = pos;
     byId("samplesBatchTags").hidden = !pos;
     byId("samplesBatchNeg").hidden = pos;
+    const lab = byId("sfBoxesLabel");
+    if (lab) lab.textContent = pos ? "正框数量" : "负框数量";
+    const negWrap = byId("sfNegBoxesWrap");
+    if (negWrap) negWrap.hidden = !pos;
+    const boxSel = byId("sfBoxes");
+    if (boxSel && boxSel.dataset.boxKind !== S.kind) {
+      fillBoxCountSelect(boxSel, S.kind);
+    }
   }
 
   function setKind(kind, search) {
@@ -1209,6 +1203,8 @@
     fillAttrSelect(byId("sfT"), "t", ATTR_TEXT.all, { skip: true, numeric: true });
     fillAttrSelect(byId("sfB"), "b", ATTR_TEXT.all, { skip: true, numeric: true });
     fillAttrSelect(byId("sfFish"), "fish", ATTR_TEXT.all, { skip: true });
+    fillBoxCountSelect(byId("sfBoxes"), S.kind);
+    fillBoxCountSelect(byId("sfNegBoxes"), "neg");
     fillAttrSelect(byId("sdH"), "h", ATTR_TEXT.skip, { numeric: true });
     fillAttrSelect(byId("sdT"), "t", ATTR_TEXT.skip, { numeric: true });
     fillAttrSelect(byId("sdB"), "b", ATTR_TEXT.skip, { numeric: true });
