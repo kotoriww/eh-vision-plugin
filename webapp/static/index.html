@@ -26,6 +26,7 @@
     <button id="trainBtn" class="btn ghost small" title="集中管理增量训练、实验追溯、模型发布与验证集">训练控制台</button>
     <button id="historyBtn" class="btn ghost small">历史</button>
     <button id="settingsBtn" class="btn ghost small">设置</button>
+    <button id="logoutBtn" class="btn ghost small" title="退出当前登录" hidden>退出</button>
     <button id="shortcutsBtn" class="btn ghost small" title="快捷键说明（按 ? 键）">?</button>
   </div>
 </header>
@@ -294,6 +295,25 @@
       </div>
     </label>
     <p class="hint">HighHeelCN.pm 只需填写 EH Web 地址与该 Token，即可调用 Web 端模型为压缩包打标；重新生成后旧 Token 立即失效。</p>
+    <div class="settings-subtitle">登录账号与密码（单用户）</div>
+    <div class="setting-grid">
+      <label class="setting-field">登录账号
+        <input id="setAuthUser" type="text" class="path" placeholder="默认 admin" autocomplete="username">
+      </label>
+      <label class="setting-field">当前密码（修改时必填）
+        <input id="setAuthCurPwd" type="password" class="path" placeholder="输入当前密码以验证" autocomplete="current-password">
+      </label>
+      <label class="setting-field">新密码（不改密码可留空）
+        <input id="setAuthNewPwd" type="password" class="path" placeholder="至少 8 位" autocomplete="new-password">
+      </label>
+      <label class="setting-field">确认新密码
+        <input id="setAuthConfirmPwd" type="password" class="path" placeholder="再次输入新密码" autocomplete="new-password">
+      </label>
+    </div>
+    <div class="setting-row">
+      <p class="hint" style="margin:0;flex:1">支持单独修改账号、单独修改密码或同时修改；更新后其他设备需重新登录。</p>
+      <button id="saveAuthBtn" class="btn ghost small" type="button">更新账号 / 密码</button>
+    </div>
     <label class="setting-field">图片大小
       <div class="setting-row">
         <input id="setCardScale" type="range" min="25" max="250" step="5" value="100">
@@ -972,6 +992,31 @@
       <button id="onboardNextBtn" class="btn primary" type="button">下一步</button>
     </div>
   </div>
+</div>
+
+<!-- 单用户登录 / 首次设置密码遮罩层 -->
+<div id="authOverlay" class="auth-overlay" hidden>
+  <form id="authForm" class="auth-card" novalidate>
+    <div class="auth-head">
+      <div class="logo">EH</div>
+      <div>
+        <h2 id="authTitle">管理员登录</h2>
+        <p id="authSub" class="hint" style="margin:4px 0 0">单用户模式，请输入账号与密码</p>
+      </div>
+    </div>
+    <label class="setting-field">账号
+      <input id="authUser" type="text" class="path" placeholder="默认 admin" autocomplete="username" required>
+    </label>
+    <label class="setting-field">密码
+      <input id="authPass" type="password" class="path" placeholder="请输入密码" autocomplete="current-password" required>
+    </label>
+    <label id="authConfirmWrap" class="setting-field" hidden>确认密码
+      <input id="authConfirm" type="password" class="path" placeholder="请再次输入密码" autocomplete="new-password">
+    </label>
+    <div id="authErr" class="auth-err" hidden></div>
+    <button id="authSubmit" class="btn primary auth-submit" type="submit">登录</button>
+    <p class="auth-foot">PM 插件（/api/pm/*）保持使用设置页的 Bearer Token 鉴权，不受 Web 登录影响。</p>
+  </form>
 </div>
 
 <script src="/static/app.js?v=2026122803"></script>

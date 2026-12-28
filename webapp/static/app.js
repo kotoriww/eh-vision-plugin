@@ -509,6 +509,231 @@ async function resumeJob() {
   pollJob(jid, seq);
 }
 
+/* ===== 单用户 Web 登录鉴权：全局 401 拦截 + 首次初始化 / 登录 / 改密 ===== */
+const authState = { authenticated: false, needsSetup: false, username: "admin", testMode: false, booted: false };
+
+const _origFetch = window.fetch.bind(window);
+window.fetch = async function (input, init) {
+  const res = await _origFetch(input, init);
+  try {
+    const url = typeof input === "string" ? input : (input && input.url) || "";
+    if (res.status === 401 && url.includes("/api/") && !url.includes("/api/auth/") && !url.includes("/api/pm/")) {
+      let needsSetup = authState.needsSetup;
+      try {
+        const cloned = await res.clone().json();
+        if (typeof cloned.needs_setup === "boolean") needsSetup = cloned.needs_setup;
+      } catch (_) {}
+      authState.authenticated = false;
+      authState.needsSetup = needsSetup;
+      const ov = $("authOverlay");
+      if (!ov || ov.hidden) {
+        showAuthOverlay(needsSetup ? "setup" : "login");
+      }
+    }
+  } catch (_) {}
+  return res;
+};
+
+function setAuthError(msg) {
+  const elErr = $("authErr");
+  if (!elErr) return;
+  if (msg) {
+    elErr.textContent = msg;
+    elErr.hidden = false;
+  } else {
+    elErr.textContent = "";
+    elErr.hidden = true;
+  }
+}
+
+const AUTH_PASSWORD_MIN = 8;
+
+function showAuthOverlay(mode = "login", prefillUser = null) {
+  const ov = $("authOverlay");
+  if (!ov) return;
+  const isSetup = mode === "setup";
+  authState.needsSetup = isSetup;
+  $("authTitle").textContent = isSetup ? "首次访问 · 设置管理员密码" : "管理员登录";
+  $("authSub").textContent = isSetup
+    ? "首次进入请设置登录账号与密码（默认账号 admin，后续可在设置页修改）"
+    : "单用户模式，请输入账号与密码继续";
+  $("authConfirmWrap").hidden = !isSetup;
+  $("authPass").autocomplete = isSetup ? "new-password" : "current-password";
+  $("authPass").placeholder = isSetup ? `请设置密码（至少 ${AUTH_PASSWORD_MIN} 位）` : "请输入密码";
+  $("authSubmit").textContent = isSetup ? "设置密码并进入" : "登录";
+  const uInput = $("authUser");
+  if (prefillUser !== null) {
+    uInput.value = prefillUser;
+  } else if (isSetup && !uInput.value.trim()) {
+    uInput.value = "admin";
+  }
+  $("authPass").value = "";
+  $("authConfirm").value = "";
+  setAuthError("");
+  ov.hidden = false;
+  document.body.classList.add("auth-locked");
+  const btn = $("logoutBtn");
+  if (btn) btn.hidden = true;
+  setTimeout(() => {
+    if (uInput.value.trim()) $("authPass").focus();
+    else uInput.focus();
+  }, 30);
+}
+
+function hideAuthOverlay() {
+  const ov = $("authOverlay");
+  if (ov) ov.hidden = true;
+  document.body.classList.remove("auth-locked");
+  const btn = $("logoutBtn");
+  if (btn) {
+    btn.hidden = Boolean(authState.testMode);
+    btn.title = `当前账号：${authState.username || "admin"}（点击退出登录）`;
+  }
+}
+
+async function onAuthReady() {
+  hideAuthOverlay();
+  if (!authState.booted) {
+    authState.booted = true;
+    loadReasons();
+  }
+  try {
+    const s = await api("/api/status");
+    if (typeof refreshModelInfo === "function") refreshModelInfo();
+    else $("modelInfo").textContent = `模型：${s.model} · ${String(s.device).toUpperCase()}`;
+    fillRoots(s);
+  } catch (e) {
+    $("modelInfo").textContent = "模型状态未知";
+  }
+  if (window.location.pathname === "/samples" && typeof window.openSamplesPage === "function") {
+    window.openSamplesPage(true);
+  } else if (window.location.pathname === "/logs" && typeof window.openLogsPage === "function") {
+    window.openLogsPage(true);
+  }
+}
+
+async function checkAuthOnBoot() {
+  try {
+    const r = await _origFetch("/api/auth/status");
+    const d = await r.json();
+    authState.authenticated = Boolean(d.authenticated);
+    authState.needsSetup = Boolean(d.needs_setup);
+    authState.username = d.username || "";
+    authState.testMode = Boolean(d.test_mode);
+    if (authState.authenticated) {
+      await onAuthReady();
+    } else {
+      showAuthOverlay(authState.needsSetup ? "setup" : "login", authState.username);
+    }
+  } catch (e) {
+    showAuthOverlay("login", "admin");
+    setAuthError("无法连接服务，请确认 Web 端已启动");
+  }
+}
+
+async function submitAuthForm(ev) {
+  ev.preventDefault();
+  const isSetup = authState.needsSetup;
+  const username = ($("authUser").value || "").trim();
+  const password = $("authPass").value || "";
+  const confirm = $("authConfirm").value || "";
+  if (!username) { setAuthError("请输入账号"); $("authUser").focus(); return; }
+  if (isSetup && [...password].length < AUTH_PASSWORD_MIN) {
+    setAuthError(`密码至少需要 ${AUTH_PASSWORD_MIN} 位`);
+    $("authPass").focus();
+    return;
+  }
+  if (!isSetup && !password) { setAuthError("请输入密码"); $("authPass").focus(); return; }
+  if (isSetup && password !== confirm) { setAuthError("两次输入的密码不一致"); $("authConfirm").focus(); return; }
+  const btn = $("authSubmit");
+  btn.disabled = true;
+  setAuthError("");
+  try {
+    const endpoint = isSetup ? "/api/auth/setup" : "/api/auth/login";
+    const payload = isSetup
+      ? { username, password, confirm_password: confirm }
+      : { username, password };
+    const r = await _origFetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    let d = {};
+    try { d = await r.json(); } catch (_) {}
+    if (!r.ok || !d.ok) {
+      setAuthError(d.detail || d.error || `操作失败（HTTP ${r.status}）`);
+      return;
+    }
+    authState.authenticated = true;
+    authState.needsSetup = false;
+    authState.username = d.username || username;
+    toast(isSetup ? "管理员密码已设置，欢迎使用" : "登录成功");
+    await onAuthReady();
+  } catch (e) {
+    setAuthError("请求失败：" + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function doLogout() {
+  try {
+    const response = await _origFetch("/api/auth/logout", { method: "POST" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  } catch (_) {
+    toast("退出登录失败，请重试", true);
+    return;
+  }
+  authState.authenticated = false;
+  closeSettings();
+  if ($("historyModal")) $("historyModal").hidden = true;
+  showAuthOverlay("login", authState.username === "admin" ? "admin" : "");
+  toast("已退出登录");
+}
+
+async function saveAuthCredentials() {
+  const newUser = ($("setAuthUser").value || "").trim();
+  const curPwd = $("setAuthCurPwd").value || "";
+  const newPwd = $("setAuthNewPwd").value || "";
+  const confirmPwd = $("setAuthConfirmPwd").value || "";
+  if (!curPwd) { toast("请先输入当前密码", true); $("setAuthCurPwd").focus(); return; }
+  if (!newUser) { toast("登录账号不能为空", true); $("setAuthUser").focus(); return; }
+  if (newPwd && [...newPwd].length < AUTH_PASSWORD_MIN) {
+    toast(`新密码至少需要 ${AUTH_PASSWORD_MIN} 位`, true);
+    $("setAuthNewPwd").focus();
+    return;
+  }
+  if (newPwd && newPwd !== confirmPwd) { toast("两次输入的新密码不一致", true); $("setAuthConfirmPwd").focus(); return; }
+  const btn = $("saveAuthBtn");
+  btn.disabled = true;
+  try {
+    const d = await api("/api/auth/credentials", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        current_password: curPwd,
+        new_username: newUser,
+        new_password: newPwd,
+        confirm_password: confirmPwd,
+      }),
+    });
+    if (!d.ok) { toast(d.error || "更新失败", true); return; }
+    authState.username = d.username || newUser;
+    $("setAuthUser").value = authState.username;
+    $("setAuthCurPwd").value = "";
+    $("setAuthNewPwd").value = "";
+    $("setAuthConfirmPwd").value = "";
+    if ($("logoutBtn")) $("logoutBtn").title = `当前账号：${authState.username}（点击退出登录）`;
+    const what = d.username_changed && d.password_changed ? "账号与密码"
+      : (d.username_changed ? "账号" : "密码");
+    toast(`登录${what}已更新`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 async function api(url, opts = {}) {
   const res = await fetch(url, opts);
   let data = {};
@@ -3146,6 +3371,10 @@ async function openSettings() {
     $("setMax").value = s.compress_max_mb;
     $("setApiToken").value = s.api_token || "";
     $("setModelsDir").value = s.models_dir || "";
+    if ($("setAuthUser")) $("setAuthUser").value = s.auth_username || authState.username || "admin";
+    if ($("setAuthCurPwd")) $("setAuthCurPwd").value = "";
+    if ($("setAuthNewPwd")) $("setAuthNewPwd").value = "";
+    if ($("setAuthConfirmPwd")) $("setAuthConfirmPwd").value = "";
     try {
       await loadModelOptions(s.models_dir || "", s.models || {});
     } catch (e) {
@@ -3700,6 +3929,9 @@ async function init() {
   $("settingsSave").addEventListener("click", saveSettings);
   $("genToken").addEventListener("click", generateToken);
   $("copyToken").addEventListener("click", copyToken);
+  $("authForm")?.addEventListener("submit", submitAuthForm);
+  $("logoutBtn")?.addEventListener("click", doLogout);
+  $("saveAuthBtn")?.addEventListener("click", saveAuthCredentials);
   $("setPosPick").addEventListener("click", () => pickSettingFolder("setPos"));
   $("setNegPick").addEventListener("click", () => pickSettingFolder("setNeg"));
   $("setModelsDirPick").addEventListener("click", async () => {
@@ -3750,7 +3982,6 @@ async function init() {
   document.addEventListener("mousedown", (e) => {
     if (!e.target.closest("#reasonCombo")) reasonComboClose();
   });
-  loadReasons();
   $("conflictOverwrite").addEventListener("click", () => closeConflict("overwrite"));
   $("conflictSkip").addEventListener("click", () => closeConflict("skip"));
   $("conflictCancel").addEventListener("click", () => closeConflict("cancel"));
@@ -3759,6 +3990,7 @@ async function init() {
   $("modalSplitBtn").addEventListener("click", () => splitPerson(state.modalId, "viewer"));
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if ($("authOverlay") && !$("authOverlay").hidden) return;
       if (!$("folderModal").hidden) { closeFolderPicker(null); return; }
       if (!$("reasonModal").hidden) { closeReasonConfig(); return; }
       if (!$("conflictModal").hidden) { closeConflict("cancel"); return; }
@@ -3769,15 +4001,7 @@ async function init() {
     }
   });
   initModalZoom();
-
-  try {
-    const s = await api("/api/status");
-    if (typeof refreshModelInfo === "function") refreshModelInfo();
-    else $("modelInfo").textContent = `模型：${s.model} · ${String(s.device).toUpperCase()}`;
-    fillRoots(s);
-  } catch (e) {
-    $("modelInfo").textContent = "模型状态未知";
-  }
+  await checkAuthOnBoot();
 }
 
 init();

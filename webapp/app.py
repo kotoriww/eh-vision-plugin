@@ -5,6 +5,7 @@ import copy
 import ctypes
 import csv
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -25,7 +26,7 @@ from typing import List
 import numpy as np
 import torch
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageFile, ImageOps
 from pydantic import BaseModel
@@ -96,6 +97,10 @@ DEFAULT_SETTINGS = {
     "compress_max_mb": 1.5,
     "api_token": "",
     "neg_reasons": [],
+    "auth_username": "admin",
+    "auth_password_hash": "",
+    "auth_secret": "",
+    "auth_token_version": 1,
 }
 
 
@@ -304,23 +309,165 @@ async def _global_error_logger(request: Request, call_next):
     return resp
 
 
+_AUTH_COOKIE_NAME = "eh_session"
+_AUTH_SESSION_TTL = 7 * 86400
+_AUTH_PBKDF2_ITERS = 600_000
+_AUTH_PASSWORD_MIN = 8
+_AUTH_FAIL_WINDOW = 300.0
+_AUTH_FAIL_MAX = 8
+_AUTH_FAILS = {}
+_AUTH_LOCK = threading.Lock()
+
+
+def _auth_username() -> str:
+    u = str(SETTINGS.get("auth_username") or "admin").strip()
+    return u or "admin"
+
+
+def _auth_has_password() -> bool:
+    return bool(str(SETTINGS.get("auth_password_hash") or "").strip())
+
+
+def _auth_token_version() -> int:
+    try:
+        return max(1, int(SETTINGS.get("auth_token_version") or 1))
+    except Exception:
+        return 1
+
+
+def _auth_secret() -> str:
+    sec = str(SETTINGS.get("auth_secret") or "").strip()
+    if not sec:
+        sec = secrets.token_hex(32)
+        SETTINGS["auth_secret"] = sec
+        save_settings(SETTINGS)
+    return sec
+
+
+def _hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _AUTH_PBKDF2_ITERS)
+    return f"pbkdf2_sha256${_AUTH_PBKDF2_ITERS}${salt.hex()}${dk.hex()}"
+
+
+def _verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iters_s, salt_hex, dk_hex = str(stored or "").split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iters = int(iters_s)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(dk_hex)
+        got = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+        return hmac.compare_digest(got, expected)
+    except Exception:
+        return False
+
+
+def _issue_session_token() -> str:
+    payload = json.dumps({
+        "u": _auth_username(),
+        "v": _auth_token_version(),
+        "exp": int(time.time()) + _AUTH_SESSION_TTL,
+    }, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    body = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(_auth_secret().encode("utf-8"), body.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def _verify_session_token(token: str) -> bool:
+    secret = SETTINGS.get("auth_secret")
+    if not token or len(token) > 1024 or not secret or not _auth_has_password():
+        return False
+    try:
+        body, sig = str(token).split(".", 1)
+        expected_sig = hmac.new(
+            secret.encode("utf-8"), body.encode("ascii"), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return False
+        pad = "=" * (-len(body) % 4)
+        data = json.loads(base64.urlsafe_b64decode((body + pad).encode("ascii")).decode("utf-8"))
+        if int(data.get("exp") or 0) <= int(time.time()):
+            return False
+        if int(data.get("v") or 0) != _auth_token_version():
+            return False
+        if str(data.get("u") or "") != _auth_username():
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _set_auth_cookie(resp: JSONResponse, request: Request) -> None:
+    resp.headers["Cache-Control"] = "no-store"
+    resp.set_cookie(
+        key=_AUTH_COOKIE_NAME,
+        value=_issue_session_token(),
+        max_age=_AUTH_SESSION_TTL,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="lax",
+        path="/",
+    )
+
+
+def _is_web_authenticated(request: Request) -> bool:
+    if TEST_MODE:
+        return True
+    return _verify_session_token(request.cookies.get(_AUTH_COOKIE_NAME, ""))
+
+
+def _validate_username(raw: str) -> str:
+    u = str(raw or "").strip()
+    if not u:
+        raise HTTPException(status_code=400, detail="账号不能为空")
+    if len(u) > 64 or any(ch.isspace() or ord(ch) < 32 for ch in u):
+        raise HTTPException(status_code=400, detail="账号长度需为 1–64 位，且不能包含空格或控制字符")
+    return u
+
+
+def _validate_password(raw: str) -> str:
+    p = str(raw or "")
+    if len(p) < _AUTH_PASSWORD_MIN:
+        raise HTTPException(status_code=400, detail=f"密码至少需要 {_AUTH_PASSWORD_MIN} 位")
+    if len(p) > 128:
+        raise HTTPException(status_code=400, detail="密码不能超过 128 位")
+    return p
+
+
 @app.middleware("http")
-async def _lan_admin_guard(request: Request, call_next):
-    """局域网访问保护：仅放行本机管理访问；非本机只放行 /api/pm/*（自带 Token）和 /api/status。"""
+async def _web_auth_guard(request: Request, call_next):
+    """单用户 Web 会话鉴权：放行前端壳、/api/auth/*、/api/status 及带 Token 的 /api/pm/*。"""
     path = request.url.path
-    if path.startswith("/api/pm/") or path == "/api/status":
+    if path.startswith("/api/pm/"):
+        try:
+            verify_pm_token(request.headers.get("authorization", ""))
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         return await call_next(request)
-    host = (request.client.host if request.client else "") or ""
-    if host in ("127.0.0.1", "::1", "localhost") or SETTINGS.get("allow_lan_admin"):
+    if TEST_MODE:
         return await call_next(request)
-    expected = SETTINGS.get("api_token", "")
-    auth = request.headers.get("authorization", "")
-    got = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    if expected and got and secrets.compare_digest(got, expected):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        own_origin = f"{request.url.scheme}://{request.url.netloc}"
+        if origin and origin.lower() != own_origin.lower():
+            return JSONResponse({"detail": "请求来源与当前工作台不一致"}, status_code=403)
+    if (
+        path in ("/", "/samples", "/logs", "/favicon.ico", "/api/status")
+        or path.startswith("/static/")
+        or path.startswith("/api/auth/")
+    ):
+        return await call_next(request)
+    if _is_web_authenticated(request):
         return await call_next(request)
     return JSONResponse(
-        status_code=403,
-        content={"detail": "管理接口仅限本机访问（外部设备仅允许调用带 Token 的 /api/pm/*）"},
+        status_code=401,
+        content={
+            "detail": "请先登录",
+            "auth_required": True,
+            "needs_setup": not _auth_has_password(),
+        },
     )
 
 
@@ -3326,7 +3473,10 @@ def logs_page():
 
 
 @app.get("/api/status")
-def status():
+def status(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    if not _is_web_authenticated(request):
+        return {"ok": True}
     return {"model": MODEL_NAME, "models": _active_models(),
             "models_dir": str(_models), "device": ct.DEV,
             "pos_root": str(POS_ROOT),
@@ -3360,6 +3510,119 @@ def models_list(dir: str = ""):
     return {"ok": True, "dir": str(d), "models": groups, "active": active}
 
 
+class AuthSetupReq(BaseModel):
+    username: str = "admin"
+    password: str
+    confirm_password: str = ""
+
+
+class AuthLoginReq(BaseModel):
+    username: str
+    password: str
+
+
+class AuthCredentialsReq(BaseModel):
+    current_password: str
+    new_username: str = ""
+    new_password: str = ""
+    confirm_password: str = ""
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    authed = _is_web_authenticated(request)
+    needs_setup = (not TEST_MODE) and (not _auth_has_password())
+    uname = _auth_username()
+    visible_user = uname if (authed or needs_setup or uname == "admin") else ""
+    return {
+        "ok": True,
+        "authenticated": authed,
+        "needs_setup": needs_setup,
+        "username": visible_user,
+        "test_mode": TEST_MODE,
+    }
+
+
+@app.post("/api/auth/setup")
+def auth_setup(req: AuthSetupReq, request: Request):
+    with _AUTH_LOCK:
+        if _auth_has_password():
+            raise HTTPException(status_code=403, detail="已设置管理员密码，请直接登录")
+        uname = _validate_username(req.username or "admin")
+        pwd = _validate_password(req.password)
+        if req.confirm_password != pwd:
+            raise HTTPException(status_code=400, detail="两次输入的密码不一致")
+        auth_settings = {"auth_username": uname, "auth_password_hash": _hash_password(pwd),
+                         "auth_token_version": 1, "auth_secret": secrets.token_hex(32)}
+        save_settings({**SETTINGS, **auth_settings})
+        SETTINGS.update(auth_settings)
+        resp = JSONResponse({"ok": True, "username": uname})
+        _set_auth_cookie(resp, request)
+    return resp
+
+
+@app.post("/api/auth/login")
+def auth_login(req: AuthLoginReq, request: Request):
+    if not _auth_has_password():
+        raise HTTPException(status_code=400, detail="首次使用请先设置管理员密码")
+    ip = (request.client.host if request.client else "") or "unknown"
+    with _AUTH_LOCK:
+        now = time.monotonic()
+        hist = [t for t in _AUTH_FAILS.get(ip, []) if now - t < _AUTH_FAIL_WINDOW]
+        if len(hist) >= _AUTH_FAIL_MAX:
+            raise HTTPException(status_code=429, detail="登录尝试过于频繁，请稍后再试")
+        ok_user = hmac.compare_digest(req.username.strip().encode("utf-8"), _auth_username().encode("utf-8"))
+        ok_pwd = len(req.password) <= 128 and _verify_password(req.password, SETTINGS.get("auth_password_hash", ""))
+        if not (ok_user and ok_pwd):
+            _AUTH_FAILS[ip] = hist + [now]
+            raise HTTPException(status_code=401, detail="账号或密码错误")
+        _AUTH_FAILS.pop(ip, None)
+        resp = JSONResponse({"ok": True, "username": _auth_username()})
+        _set_auth_cookie(resp, request)
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+    resp.delete_cookie(_AUTH_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/api/auth/credentials")
+def auth_update_credentials(req: AuthCredentialsReq, request: Request):
+    with _AUTH_LOCK:
+        if not _is_web_authenticated(request):
+            raise HTTPException(status_code=401, detail="请先登录")
+        if not _auth_has_password():
+            raise HTTPException(status_code=400, detail="尚未初始化管理员密码")
+        if len(req.current_password) > 128 or not _verify_password(req.current_password, SETTINGS.get("auth_password_hash", "")):
+            raise HTTPException(status_code=401, detail="当前密码错误")
+        cur_user = _auth_username()
+        target_user = _validate_username(req.new_username) if req.new_username.strip() else cur_user
+        username_changed = target_user != cur_user
+        password_changed = bool(req.new_password)
+        if not username_changed and not password_changed:
+            raise HTTPException(status_code=400, detail="请填写新的账号或新密码")
+        auth_settings = {"auth_username": target_user, "auth_token_version": _auth_token_version() + 1}
+        if password_changed:
+            new_pwd = _validate_password(req.new_password)
+            if req.confirm_password != new_pwd:
+                raise HTTPException(status_code=400, detail="两次输入的新密码不一致")
+            auth_settings["auth_password_hash"] = _hash_password(new_pwd)
+        save_settings({**SETTINGS, **auth_settings})
+        SETTINGS.update(auth_settings)
+        resp = JSONResponse({
+            "ok": True,
+            "username": target_user,
+            "username_changed": username_changed,
+            "password_changed": password_changed,
+        })
+        _set_auth_cookie(resp, request)
+    return resp
+
+
 @app.get("/api/settings")
 def get_settings():
     return {"ok": True, "pos_root": str(POS_ROOT), "neg_root": str(NEG_ROOT),
@@ -3367,7 +3630,8 @@ def get_settings():
             "model": MODEL_NAME,
             "compress_threshold_mb": SETTINGS["compress_threshold_mb"],
             "compress_max_mb": SETTINGS["compress_max_mb"], "test_mode": TEST_MODE,
-            "api_token": SETTINGS.get("api_token", "")}
+            "api_token": SETTINGS.get("api_token", ""),
+            "auth_username": _auth_username()}
 
 
 @app.post("/api/token/generate")
@@ -3384,7 +3648,7 @@ def verify_pm_token(authorization: str) -> None:
     if not expected:
         raise HTTPException(status_code=401, detail="Web 端尚未生成访问 Token")
     got = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-    if not got or not secrets.compare_digest(got, expected):
+    if not got or not secrets.compare_digest(got.encode("utf-8"), expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Token 无效")
 
 
