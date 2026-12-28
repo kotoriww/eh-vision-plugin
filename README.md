@@ -1,16 +1,18 @@
-# EH 鞋履视觉识别插件
+# EH Footwear Vision Plugin
+
+**English** · [简体中文](./README.zh-CN.md)
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 
-基于三阶段视觉识别管线的本地鞋履检测、分类打标工作台与 [LANraragi](https://github.com/Difegue/LANraragi) 元数据插件，集成 **Web 打标台 / 样本管理 / 增量训练与全量重训 / 模型热更新** 于一体（FastAPI 单服务，默认端口 `8000`）。
+A local footwear detection, classification, and annotation workbench with a metadata plugin for [LANraragi](https://github.com/Difegue/LANraragi). A single FastAPI service on port 8000 provides the annotation workbench, sample management, incremental fine-tuning, full retraining, and model hot-swapping.
 
-## 核心架构
+## Architecture
 
-1. **检测器（Det）**：`YOLO11-L` —— 定位图中鞋履目标框（`imgsz=1280`）。
-2. **门控（Gate）**：`ResNet-50` —— 无鞋/误检过滤，控制正样本召回率并拦截负样本。
-3. **属性分类（Attr）**：`ConvNeXt-Base` —— 多头识别跟高（低跟 / 中跟 / 高跟 / 恨天高 / 木履）、透明（内部防误判特征）、鞋型（一字带 / 全包 / 半包）、鱼嘴（鱼嘴 / 非鱼嘴 / 跳过）。
+1. **Detector (Det)** uses YOLO11-L to locate footwear in images at an input size of 1280.
+2. **Gate** uses ResNet-50 to filter false detections and images without footwear while maintaining recall.
+3. **Attribute classifier (Attr)** uses ConvNeXt-Base with separate heads for heel height (low, medium, high, ultra-high, and clogs), transparency (an internal feature for reducing false positives), shoe style (single strap, fully enclosed, and partially enclosed), and peep toe (yes, no, or skip).
 
-仓库随附的默认权重配置记录在 `models/active_models.json`。本机在训练台热更新后会改用已发布的权重。
+The repository ships with the following configuration in `models/active_models.json`. Publishing a model in the training console updates the active configuration on that machine.
 
 ```json
 {
@@ -20,103 +22,101 @@
 }
 ```
 
-## 快速启动
+## Quick start
 
-Windows 启动脚本使用项目的 `.venv\Scripts\pythonw.exe`。首次检出仓库后，用 Git LFS 下载随附权重，并确认虚拟环境已安装 PyTorch、Ultralytics、FastAPI 和 Pillow 等运行依赖。
+The Windows launch scripts use the project's `.venv\Scripts\pythonw.exe`. After cloning the repository, use Git LFS to download the bundled model weights and make sure the virtual environment has the runtime dependencies installed, including PyTorch, Ultralytics, FastAPI, and Pillow.
 
-- **启动 Web 服务并打开浏览器**：`启动Web端.bat`（默认地址 `http://127.0.0.1:8000`）
-- **关闭 Web 服务**：`关闭Web端.bat`
-- **查询服务状态**：`service_ctl.ps1 -Action status -Service web`。把 `status` 换成 `start` 或 `stop` 可启停服务，启动时可加 `-OpenBrowser`。
+- Run `启动Web端.bat` to start the Web service and open the browser. The default URL is `http://127.0.0.1:8000`.
+- Run `关闭Web端.bat` to stop the Web service.
+- Run `.\service_ctl.ps1 -Action status -Service web` in PowerShell to check the service status. Use `start` or `stop` in place of `status` to control the service. Add `-OpenBrowser` when starting to open the browser.
 
-Web 由 Windows 任务计划程序在当前用户会话中无窗口运行。异常退出后约 5 秒重试，启动错误和进程退出码分别记录在 `.run/web.err.log` 和 `.run/web-process.log`。用 `关闭Web端.bat` 可同时停止 Web 和守护任务。
+Windows Task Scheduler runs the Web service without a window in the current user's session. After an unexpected exit, it retries in about five seconds. Startup errors go to `.run/web.err.log`, and process exit codes go to `.run/web-process.log`. The stop script also stops the watchdog task.
 
-## 主要功能
+## Features
 
-### 1. 打标台（`/`）
-- 支持扫描本地文件夹或上传图片及 `zip / rar / 7z` 压缩包并自动解压识别。单个识别批次最多处理 20,000 张图片。大量图片可直接扫描目录或打包上传。
-- **统一外壳与文件夹浏览**：支持多层文件夹浏览、面包屑导航、平铺全部 / 分层浏览一键切换。
-- **文件夹独立分页**：预设 `20 / 30 / 40 / 50 / 60`，支持手动输入（`1–500`）并独立记忆至浏览器 `localStorage`。
-- **双层筛选**：
-  - 顶部置信度与操作状态筛选（未操作 / 低中高置信 / 无鞋跳过 / 需人工识别 / 全部）。
-  - 第二行属性与关键词筛选（文件名/路径、跟高、透明、鞋型、木履、鱼嘴、人工标签、人工画框、画框数量），基于**最终写入文件的属性**（未修改前用模型结果，人工调整后用人工值）。
-  - 文件夹视图会跨层级检索匹配图片。切换筛选条件会立即查询，修改框和标签时保留当前结果，点击「搜索」或按回车可按同一条件重查。
-- **画框、拆分与批量操作**：支持手动增删改框、单人拆分与撤回拆分、批量修改属性并复制到正/负样本目录、撤回复制、自动保存草稿与历史识别恢复。
-- **停止与恢复**：停止识别会在后台处理到可中止位置后生效，已处理结果可继续使用。「恢复识别」只继续当前批次，已保存的结果可从识别历史重新打开。
+### Annotation workbench (`/`)
 
-### 2. 样本管理（`/samples`）
-- 正样本 / 负样本独立管理，支持分层文件夹浏览与「平铺全部」切换。
-- **独立分页与记忆**：文件夹每页数量与图片每页数量独立存储于 `localStorage`，均支持 `20 / 30 / 40 / 50 / 60` 预设及手动输入。
-- 支持多维属性筛选、卡片内直接编辑标签、画框编辑、大图灯箱预览、批量修改、正负样本互转、移除清单（可选是否同步删除磁盘文件）。
-- 与打标台共用正负框数量筛选，支持「包含正框」「包含负框」及具体框数。编辑后保留当前结果，点击「搜索」或按回车可重查。
+- Scan local folders or upload images and ZIP, RAR, or 7z archives. Archives are extracted automatically. A batch can process up to 20,000 images. For large batches, scan a folder directly or upload an archive.
+- Browse nested folders with breadcrumbs or switch to a flat view. Each folder has independent pagination with presets of 20, 30, 40, 50, and 60 images per page. Custom values from 1 to 500 are saved in the browser's `localStorage`.
+- Filter by confidence or annotation status, including untouched, low, medium, or high confidence, skipped because no shoes were found, needs manual review, and all images. A second row filters by file name or path, heel height, transparency, shoe style, clogs, peep toe, manual labels or boxes, and box counts. Attribute filters use the values that would be saved, starting with model predictions and incorporating manual edits.
+- Folder searches include nested levels. Changing a filter runs a search immediately. Editing boxes or labels keeps the current results visible. Select **Search** or press **Enter** to run the same search again.
+- Add, edit, or remove boxes, split an image into single-person images and undo the split, edit attributes in bulk, and copy images to positive or negative sample folders. Copy operations can be undone. Drafts are saved automatically, and previous scans can be reopened from history.
+- A stop request takes effect at the next safe stopping point. Results already processed remain available. **Resume scan** continues the current batch. Reopen a saved batch from scan history.
 
-### 3. 增量训练与全量重训
-- Web 端弹窗提供 **6 个训练入口**：门控 / 属性 / 检测器各自的「增量微调」与「全量重训」。
-- **可配置轮次**：6 个按钮旁均可自定义训练轮次（`1–500`），并自动记忆到 `localStorage`。
-- **检测器可调退火比例**：两个检测器按钮支持配置退火百分比（默认 `15%`，范围 `0–50%`），自动按 `round(轮次 × 百分比%)` 计算并传入 `--close-mosaic`（`0` 为关闭退火）。
-- **实时日志与指标**：右侧实时查看训练日志，左侧显示样本统计、逐轮指标与进度条。验证通过的候选模型支持一键热更新，发布前会备份当前权重配置，新模型加载失败时会恢复原配置。
-- **验证集管理**：在训练控制台查看固定验证集，预览填补或重建的影响，再确认应用。
-- **训练数据与验收**：三类模型使用样本管理清单和固定验证集。检测器和属性的额外采样分别来自清单中的检测难例和属性难例标记。候选权重按现有留出集指标验收。旧断点需要能确认数据来自当前清单流程，才能继续训练。
-- **训练日志路径**：每次训练会按时间戳独立保存为 `.log` 文件，不会覆盖或清除历史日志：
-  `scan3\studio_output\logs\`
+### Sample management (`/samples`)
 
-### 4. 统一确认弹窗与界面体验
-- 站内全部确认操作统一使用深色主题弹窗（按 `info / retrain / warn / danger` 区分配色），支持 `Enter` 确认、`Esc` 取消、点击遮罩关闭及参数键值化排版。
-- 卡片缩放比例在「设置」中调整，打标台与样本管理共用（最高 `250%`）。
+- Manage positive and negative samples separately, with nested and flat browsing views.
+- Set folder and image page sizes independently using presets of 20, 30, 40, 50, and 60 or a custom value. The browser remembers both settings.
+- Filter by attributes, edit labels and boxes on cards, preview full-size images in a lightbox, edit samples in bulk, and move samples between positive and negative sets. Removing a manifest entry can also delete its file if selected.
+- The same box-count filters are available in both workbenches, including **Contains positive boxes**, **Contains negative boxes**, and specific counts. Edits keep the current results visible. Select **Search** or press **Enter** to run the search again.
 
-## 历史记录与缓存
+### Incremental fine-tuning and full retraining
 
-- 识别历史保留最近 10 条。手动删除或自动淘汰历史时，回收无引用的解压数据、上传文件、拆分图和打标台缩略图。其他历史或当前打标台仍在用的文件会保留。
-- 已保存的标注草稿可以独立于解压目录存在。有效的旧草稿在清理解压文件前会保存图片指纹，同一压缩包重新解压后可按图片内容恢复草稿。
-- Web 启动后及之后每 15 分钟检查缓存。`uploads`、`splits` 和打标台 `thumbs` 中闲置超过 3 天的无引用文件会清理。样本管理的 `sample_thumbs` 也按闲置 3 天清理，缩略图可从样本原图重新生成。
-- `scripts/cleanup_unused_files.py` 默认预览已知的测试和调试目录。确认后可加 `--execute`。此脚本只处理 `.screenshots`、`webapp/work/test_pos` 和 `webapp/work/test_neg`。
+- The training dialog offers six actions, with incremental fine-tuning and full retraining for each of the detector, gate, and attribute models. Each action remembers its epoch count (1–500) in the browser.
+- Both detector actions support a configurable mosaic annealing percentage of 0–50%, with a default of 15%. The console passes the rounded number of epochs to `--close-mosaic`. A value of 0 disables annealing.
+- The console shows live training logs, sample counts, per-epoch metrics, and progress. A candidate model that passes validation can be hot-swapped from the console. The service backs up the active configuration before publishing and restores it if the new model fails to load.
+- The console can display the fixed validation sets and preview the effects of filling gaps or rebuilding them before applying the changes.
+- All three model types train from sample manifests and fixed validation sets. Extra sampling for detector and attribute training comes from their respective hard-example flags in the manifest. Candidate weights are evaluated on the held-out validation data. An older checkpoint can be resumed when its data source can be verified against the current manifest workflow.
+- Training logs are stored in separate, timestamped `.log` files under `scan3/studio_output/logs/`.
 
-## LANraragi 插件接入（`HighHeelCN.pm` v5.0）
+### Confirmation dialogs and display settings
 
-1. 将 `HighHeelCN.pm` 放入 LANraragi 元数据插件目录并启用。
-2. 在 EH Web 端 **「设置 → PM 插件访问」** 中生成访问 Token。
-3. 在 LANraragi 插件设置中填写：
-   - **EH Web 服务地址**：本机填 `http://127.0.0.1:8000`；Docker 环境请填宿主机局域网 IP（如 `http://192.168.1.100:8000`）。
-   - **访问 Token**：填入刚才生成的 Token（接口：`POST /api/pm/archive`，`Authorization: Bearer <token>`）。
+- Confirmation dialogs share a dark theme with colors for informational, retraining, warning, and destructive actions. Press **Enter** to confirm, press **Esc** or select the backdrop to dismiss, and review operation parameters in a key-value layout.
+- Card zoom is shared by the annotation and sample workbenches. It can be set to up to 250% in **Settings**.
 
-### 插件输出标签规则
-- **跟高三选一（取整档命中过的最高档）**：`女性:识别中跟` / `女性:识别高跟` / `女性:识别超高跟`
-- **独立可共存标签**：`女性:识别木履` / `女性:识别鱼嘴` / `女性:识别一字带`
-- **仅在存在跟高标签时输出**：`女性:识别半包鞋型` / `女性:识别全包鞋型`
-- 透明 / 非透明仅作内部特征防误判，不输出标签。
+## Scan history and caches
 
-## 目录结构
+- The service keeps the ten most recent scans. Deleting a scan manually or aging it out frees unreferenced extracted files, uploads, split images, and workbench thumbnails. Files used by another saved scan or the current workbench are retained.
+- Saved annotation drafts can outlive their extracted files. Before the cache is cleared, valid older drafts are updated with image fingerprints so the service can recover annotations by image content when the archive is extracted again.
+- The service checks caches at startup and every 15 minutes thereafter. Unreferenced files in `uploads`, `splits`, and the workbench's `thumbs` cache are removed after three idle days. Sample thumbnails in `sample_thumbs` are also removed after three idle days and can be regenerated from the source images.
+- `scripts/cleanup_unused_files.py` previews known test and debug folders by default. Pass `--execute` to apply the cleanup. The script operates on `.screenshots`, `webapp/work/test_pos`, and `webapp/work/test_neg` only.
+
+## LANraragi integration (`HighHeelCN.pm` v5.0)
+
+1. Place `HighHeelCN.pm` in the LANraragi metadata plugin directory and enable it.
+2. In the EH workbench, open **Settings** (`设置`), then **PM Plugin Access** (`PM 插件访问`), and generate an access token.
+3. Enter the Web service URL and access token in the LANraragi plugin settings. Use `http://127.0.0.1:8000` for a local installation or the host's LAN address, such as `http://192.168.1.100:8000`, for a Docker installation. The plugin calls `POST /api/pm/archive` with `Authorization: Bearer <token>`.
+
+### Output tags
+
+- **Heel height.** The highest matching category is emitted as one of `女性:识别中跟` (medium), `女性:识别高跟` (high), or `女性:识别超高跟` (ultra-high).
+- **Independent tags.** `女性:识别木履` (clogs), `女性:识别鱼嘴` (peep toe), and `女性:识别一字带` (single strap) can coexist.
+- **Shoe style.** `女性:识别半包鞋型` (partially enclosed) and `女性:识别全包鞋型` (fully enclosed) require a heel-height tag.
+- Transparency is used internally to reduce false positives and does not produce a tag.
+
+## Repository layout
 
 ```text
 EH视觉识别插件/
-├── HighHeelCN.pm            # LANraragi 元数据插件（v5.0）
-├── service_ctl.ps1          # Web 服务启停控制脚本
-├── 启动Web端.bat            # 一键启动 Web 服务并打开浏览器
-├── 关闭Web端.bat            # 一键关闭 Web 服务
+├── HighHeelCN.pm            # LANraragi metadata plugin (v5.0)
+├── service_ctl.ps1          # Web service control script
+├── 启动Web端.bat            # Starts the Web service and opens the browser
+├── 关闭Web端.bat            # Stops the Web service
 ├── LICENSE                  # MIT + NO CLAUDE License (MITNC-1.0)
-├── README.md                # 项目说明文档
+├── README.md                # English documentation (default)
+├── README.zh-CN.md           # Simplified Chinese documentation
 ├── models/
-│   └── active_models.json   # 当前线上启用的检测 / 门控 / 属性权重配置
+│   └── active_models.json   # Active detector, gate, and attribute model weights
 ├── webapp/
-│   ├── app.py               # FastAPI 主服务、识别任务调度与 PM API
-│   ├── studio_api.py        # 增量训练、全量重训、日志与模型热更新接口
-│   ├── samples_api.py       # 样本管理浏览、筛选、编辑与互转接口
-│   ├── compression.py       # 大图自动压缩处理
-│   ├── eh_state.db           # 本机 SQLite 状态，由 Web 自动生成
-│   ├── work/                 # 本机缓存、暂存文件和回收站
-│   └── static/              # 前端页面与脚本（index.html / style.css / app.js / studio.js / samples.js）
-├── 正样本/                  # 正样本图片与 tags.json / tags.csv
-├── 负样本/                  # 负样本图片与 tags.json / tags.csv
+│   ├── app.py               # FastAPI service, scan scheduling, and plugin API
+│   ├── studio_api.py        # Training, logs, and model hot-swapping
+│   ├── samples_api.py       # Sample browsing, filtering, editing, and conversion
+│   ├── compression.py       # Automatic compression of large images
+│   ├── eh_state.db           # Local SQLite state, created by the Web service
+│   ├── work/                 # Local caches, staging files, and recycle bin
+│   └── static/              # Frontend pages and scripts
+├── 正样本/                  # Positive sample images and tags.json / tags.csv
+├── 负样本/                  # Negative sample images and tags.json / tags.csv
 └── scan3/
     ├── classify_to_train1.py
     └── studio_output/
-        └── logs/            # 历史与实时训练日志（按时间戳保留）
+        └── logs/            # Current and historical training logs by timestamp
 ```
 
-升级现有项目时，如果 `训练工作区/scan3` 仍存在，训练数据暂时继续使用旧路径。等训练结束并停止 Web 服务后，将旧目录中的 `runs`、`studio_cache`、`studio_output` 等运行数据移入根目录的 `scan3`，保留根目录内的新版脚本。删除旧目录后重启服务，SQLite 中的实验、发布与验证集记录会自动关联到新路径。
+If you are upgrading an existing installation and `训练工作区/scan3` still exists, the service continues to use that location for training data. After training has finished and the Web service is stopped, move the runtime data, including `runs`, `studio_cache`, and `studio_output`, into the root `scan3` directory. Keep the newer scripts already in the root `scan3`. After removing the old directory and restarting the service, the SQLite records for experiments, releases, and validation sets will be associated with the new paths.
 
-## 许可协议
+## License
 
-本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（SPDX 标识：`LicenseRef-MITNC-1.0`），版权归属 `kotoriwww`。详情请参阅根目录 [`LICENSE`](./LICENSE)。
+Copyright © kotoriwww. This project uses the **MIT + NO CLAUDE License (MITNC-1.0)**, with SPDX identifier `LicenseRef-MITNC-1.0`. See [LICENSE](./LICENSE).
 
-- 该协议属于 **source-available** 许可证，并非 OSI 认证的开源许可证。
-- 仅适用于本项目拥有版权的原创代码与资料；第三方依赖库（如 PyTorch、Ultralytics YOLO 等）仍遵循其各自原有的开源许可协议。
+This is a source-available license and is not an OSI-approved open-source license. It applies to the original code and materials copyrighted by this project. Third-party dependencies such as PyTorch and Ultralytics YOLO remain under their own licenses.
