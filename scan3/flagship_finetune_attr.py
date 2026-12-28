@@ -27,6 +27,24 @@ def log_nonfinite(message, **details):
         {"message": message, **details}, ensure_ascii=False, allow_nan=False))
 
 
+def _is_fused_adamw_ckpt(rck) -> bool:
+    if not isinstance(rck, dict):
+        return False
+    mode = rck.get("optimizer_mode")
+    if isinstance(mode, str) and mode == "fused":
+        return True
+    if rck.get("fused_adamw") is True:
+        return True
+    opt_state = rck.get("optimizer")
+    if isinstance(opt_state, dict):
+        groups = opt_state.get("param_groups")
+        if isinstance(groups, list) and any(
+            isinstance(g, dict) and bool(g.get("fused", False)) for g in groups
+        ):
+            return True
+    return False
+
+
 def flat_metrics(m):
     heads = m.get("heads") or {}
     out = {"tag_acc": float(m.get("tag_acc", 0.0))}
@@ -36,6 +54,9 @@ def flat_metrics(m):
 
 
 def train(args):
+    args.workers = int(args.workers)
+    if args.workers <= 0:
+        raise SystemExit("--workers 必须为正整数（常规训练启用 persistent_workers，默认 2）")
     torch.set_num_threads(4)
     import random
     import numpy as np
@@ -57,6 +78,8 @@ def train(args):
         if not checkpoint_uses_sample_manifests(ckpt_path):
             raise SystemExit("断点缺失或无法确认只使用样本清单，请重新开始属性训练")
         rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if _is_fused_adamw_ckpt(rck):
+            raise SystemExit("断点续训已中止：检测到旧版 fused AdamW 实验断点，现已统一使用标准 AdamW，请从底座权重开启新任务")
         if rck.get("data_source") != TRAIN_DATA_SOURCE:
             raise SystemExit("断点数据来源不匹配，请重新开始属性训练")
         ck_ds_fp = rck.get("dataset_fingerprint")
@@ -111,7 +134,7 @@ def train(args):
     use_amp = torch.cuda.is_available()
     use_bf16 = use_amp and torch.cuda.is_bf16_supported(including_emulation=False)
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    old_eval = fa.evaluate(base_model, val_items, "base", amp_dtype=amp_dtype)
+    old_eval = fa.evaluate(base_model, val_items, "base", amp_dtype=amp_dtype, workers=args.workers)
     old_flat = flat_metrics(old_eval)
     del base_model
     if compare_ck is not ck:
@@ -134,7 +157,8 @@ def train(args):
     sampler = fa.make_sampler(train_items, hard_weight=args.hard_weight)
     dl = torch.utils.data.DataLoader(
         fa.AttrSet(train_items, True), batch_size=args.batch, sampler=sampler,
-        num_workers=args.workers, pin_memory=True, drop_last=True)
+        num_workers=args.workers, pin_memory=True, drop_last=True,
+        persistent_workers=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warm_ep = (min(args.warmup, max(0, args.epochs - 1))
                if args.warmup >= 0 else min(2, max(0, args.epochs - 1)))
@@ -153,7 +177,6 @@ def train(args):
         f"eta_min={eta_min} from_imagenet={args.from_imagenet}")
     amp_label = ("bf16" if amp_dtype == torch.bfloat16 else "fp16") if use_amp else False
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
-    log(f"ATTR_AMP mode={amp_label}")
     best = best_state = None
     best_ep = 0
     start_ep = 1
@@ -192,6 +215,7 @@ def train(args):
             epoch_f.write_text("", encoding="utf-8")
         except OSError:
             pass
+    log(f"ATTR_AMP mode={amp_label} workers={args.workers} persistent_workers=True grad_checkpoint=False")
     t0 = time.time()
     for ep in range(start_ep, total_epochs + 1):
         model.train()
@@ -264,7 +288,7 @@ def train(args):
             scaler.update()
             opt.zero_grad(set_to_none=True)
         sched.step()
-        m = fa.evaluate(model, val_items, f"ep{ep}", amp_dtype=amp_dtype)
+        m = fa.evaluate(model, val_items, f"ep{ep}", amp_dtype=amp_dtype, workers=args.workers)
         flat = flat_metrics(m)
         row = {"epoch": ep, "total": total_epochs,
                "loss": round(tot / max(n, 1), 4),
@@ -321,11 +345,12 @@ def train(args):
             }, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
             log(f"ATTR_CKPT_SAVE_SKIP {e}")
+    del dl
     if best_state is None:
         best_state = {k: v.detach().cpu().clone()
                       for k, v in model.state_dict().items()}
     model.load_state_dict(best_state)
-    final = fa.evaluate(model, val_items, "best", amp_dtype=amp_dtype)
+    final = fa.evaluate(model, val_items, "best", amp_dtype=amp_dtype, workers=args.workers)
     new_flat = flat_metrics(final)
 
     tol = args.acc_tol
@@ -382,7 +407,9 @@ def train(args):
               "from_imagenet": bool(args.from_imagenet),
               "warmup": int(args.warmup), "min_lr": float(args.min_lr),
               "head_tol": float(args.head_tol),
-              "soft_h": bool(args.soft_h), "workers": args.workers, "best_epoch": best_ep,
+              "soft_h": bool(args.soft_h), "workers": args.workers,
+              "persistent_workers": True, "grad_checkpoint": False,
+              "best_epoch": best_ep,
               "full_mode": bool(args.full_mode), "acc_tol": args.acc_tol,
               "old": old_flat, "new": new_flat,
               "validated": bool(validated),
@@ -418,7 +445,8 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--accum", type=int, default=2)
-    ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=2,
+                    help="训练与验证读盘工作线程数（须为正整数，默认 2）")
     ap.add_argument("--hard-weight", type=float, default=1.5,
                     help="清单中属性难例的采样权重")
     ap.add_argument("--soft-h", action="store_true",
@@ -454,7 +482,9 @@ def main():
                     help="YOLO-Pose 批量推理大小（建议 4 或 8）")
     ap.set_defaults(soft_h=True)
     args = ap.parse_args()
-    args.workers = max(0, int(args.workers))
+    args.workers = int(args.workers)
+    if args.workers <= 0:
+        raise SystemExit("--workers 必须为正整数（常规训练启用 persistent_workers，默认 2）")
     # 桥接在途 v14 编排器：其内存中仍是旧阶段3参数（18轮增量微调），
     if not args.soft_h:
         log("WARN 属性增量默认启用 soft-h；本次显式关闭")

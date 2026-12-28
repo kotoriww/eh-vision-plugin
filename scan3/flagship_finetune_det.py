@@ -507,7 +507,7 @@ def main():
 
     def det_val(weights):
         m = YOLO(str(weights)).val(data=str(ds / "data.yaml"),
-                                   imgsz=args.imgsz, batch=args.batch,
+                                   imgsz=args.imgsz, batch=2,
                                    conf=0.001, iou=0.6, workers=0,
                                    verbose=False, plots=False)
         return {"mAP50": round(float(m.box.map50), 4),

@@ -812,7 +812,7 @@ def prepare_gate_dataset(pos_rows, val_rels, neg_rows, neg_val_rels, det_path,
     }
 
 
-def scores(model, files, mask4=False, meta_map=None, *, amp_dtype=torch.float16):
+def scores(model, files, mask4=False, meta_map=None, *, amp_dtype=torch.float16, workers=2):
     dev = next(model.parameters()).device
     model.eval()
     tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize(*NORM)])
@@ -820,29 +820,42 @@ def scores(model, files, mask4=False, meta_map=None, *, amp_dtype=torch.float16)
         meta_map = load_meta(Path(files[0]).parent)
     meta_map = meta_map or {}
     out = []
+    if not files:
+        return np.asarray(out, dtype=np.float32)
+
+    def _load_one(p):
+        pp = Path(p)
+        with Image.open(pp) as im:
+            rgb = tf(im.convert("RGB"))
+        if mask4:
+            rbox = meta_map.get(str(pp)) or meta_map.get(pp.name) or [0.0, 0.0, 1.0, 1.0]
+            mask = TF.to_tensor(make_box_mask_pil(rbox, SIZE))
+            return torch.cat([rgb, mask], dim=0)
+        return rgb
+
+    n_workers = max(0, int(workers))
+    chunks = [files[s:s + 96] for s in range(0, len(files), 96)]
     with torch.inference_mode():
-        for s in range(0, len(files), 96):
-            xs = []
-            for p in files[s:s + 96]:
-                pp = Path(p)
-                with Image.open(pp) as im:
-                    rgb = tf(im.convert("RGB"))
-                if mask4:
-                    rbox = meta_map.get(str(pp)) or meta_map.get(pp.name) or [0.0, 0.0, 1.0, 1.0]
-                    mask = TF.to_tensor(make_box_mask_pil(rbox, SIZE))
-                    xs.append(torch.cat([rgb, mask], dim=0))
-                else:
-                    xs.append(rgb)
-            x = torch.stack(xs).to(dev)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
-                out.extend(torch.sigmoid(model(x)).squeeze(1).float().cpu().tolist())
+        if n_workers <= 0:
+            for chunk in chunks:
+                xs = [_load_one(p) for p in chunk]
+                x = torch.stack(xs).to(dev)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
+                    out.extend(torch.sigmoid(model(x)).squeeze(1).float().cpu().tolist())
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="gate-val") as pool:
+                cur_futs = [pool.submit(_load_one, p) for p in chunks[0]]
+                for idx in range(len(chunks)):
+                    xs = [f.result() for f in cur_futs]
+                    if idx + 1 < len(chunks):
+                        cur_futs = [pool.submit(_load_one, p) for p in chunks[idx + 1]]
+                    x = torch.stack(xs).to(dev)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
+                        out.extend(torch.sigmoid(model(x)).squeeze(1).float().cpu().tolist())
     return np.asarray(out, dtype=np.float32)
 
 
-def metrics_at(model, pos_files, neg_files, thr, mask4=False, pos_meta=None, neg_meta=None,
-               *, amp_dtype=torch.float16):
-    sp = scores(model, pos_files, mask4=mask4, meta_map=pos_meta, amp_dtype=amp_dtype)
-    sn = scores(model, neg_files, mask4=mask4, meta_map=neg_meta, amp_dtype=amp_dtype)
+def metrics_from_scores(sp, sn, thr):
     pr = float((sp < thr).mean()) if len(sp) else 0.0
     nb = float((sn >= thr).mean()) if len(sn) else 0.0
     return {"thr": round(float(thr), 3), "pos_recall": round(pr, 4),
@@ -851,17 +864,29 @@ def metrics_at(model, pos_files, neg_files, thr, mask4=False, pos_meta=None, neg
             "pos_n": int(len(sp)), "neg_n": int(len(sn))}
 
 
+def metrics_at(model, pos_files, neg_files, thr, mask4=False, pos_meta=None, neg_meta=None,
+               *, amp_dtype=torch.float16, workers=2):
+    sp = scores(model, pos_files, mask4=mask4, meta_map=pos_meta,
+                amp_dtype=amp_dtype, workers=workers)
+    sn = scores(model, neg_files, mask4=mask4, meta_map=neg_meta,
+                amp_dtype=amp_dtype, workers=workers)
+    return metrics_from_scores(sp, sn, thr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--epochs", type=int, default=35)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--det", default=str(MODELS / "shoe_det_v4.pt"))
     args = ap.parse_args()
+    args.workers = int(args.workers)
+    if args.workers <= 0:
+        raise SystemExit("--workers 必须为正整数（常规训练启用 persistent_workers，默认 2）")
     torch.set_num_threads(4)
     random.seed(SEED)
     np.random.seed(SEED)
@@ -915,7 +940,7 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     dl = DataLoader(GateSet(train_items, True), batch_size=args.batch,
                     shuffle=True, num_workers=args.workers, pin_memory=True,
-                    drop_last=True)
+                    drop_last=True, persistent_workers=True)
     use_amp = torch.cuda.is_available()
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     best = best_state = None
@@ -941,6 +966,7 @@ def main():
         if best is None or m["balanced_acc"] > best:
             best = m["balanced_acc"]
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    del dl
     if best_state is not None:
         model.load_state_dict(best_state)
     sp, sn = scores(model, pos_va), scores(model, neg_va)
@@ -952,7 +978,7 @@ def main():
     ok = [c for c in cands if c[1] >= 0.985]
     best_c = max(ok or cands, key=lambda c: (c[3], c[1], c[2]))
     thr = best_c[0]
-    new = metrics_at(model, pos_va, neg_va, thr)
+    new = metrics_from_scores(sp, sn, thr)
     old = {"error": "v10 未找到"}
     try:
         dc = torch.load(MODELS / "ns_cnn_v10.pt", map_location="cpu",

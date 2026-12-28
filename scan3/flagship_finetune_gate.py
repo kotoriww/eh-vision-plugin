@@ -26,6 +26,24 @@ def log_nonfinite(message, **details):
         {"message": message, **details}, ensure_ascii=False, allow_nan=False))
 
 
+def _is_fused_adamw_ckpt(rck) -> bool:
+    if not isinstance(rck, dict):
+        return False
+    mode = rck.get("optimizer_mode")
+    if isinstance(mode, str) and mode == "fused":
+        return True
+    if rck.get("fused_adamw") is True:
+        return True
+    opt_state = rck.get("optimizer")
+    if isinstance(opt_state, dict):
+        groups = opt_state.get("param_groups")
+        if isinstance(groups, list) and any(
+            isinstance(g, dict) and bool(g.get("fused", False)) for g in groups
+        ):
+            return True
+    return False
+
+
 def _default_det_path() -> str:
     act = fg.MODELS / "active_models.json"
     if act.is_file():
@@ -50,7 +68,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--batch", type=int, default=64)
-    ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=2,
+                    help="训练与验证读盘工作线程数（须为正整数，默认 2）")
     ap.add_argument("--det", default=_default_det_path(),
                     help="挖负样本使用的检测器")
     # 旧的训练启动器仍可能传入已废弃的自检参数。
@@ -75,7 +94,9 @@ def main():
     ap.add_argument("--smoke", action="store_true",
                     help="使用独立 smoke 缓存目录做小样本验证")
     args = ap.parse_args()
-    args.workers = max(0, int(args.workers))
+    args.workers = int(args.workers)
+    if args.workers <= 0:
+        raise SystemExit("--workers 必须为正整数（常规训练启用 persistent_workers，默认 2）")
 
     torch.set_num_threads(4)
     random.seed(fg.SEED)
@@ -134,6 +155,8 @@ def main():
         if not checkpoint_uses_sample_manifests(ckpt_path):
             raise SystemExit("旧断点无法确认只使用样本清单，请重新开始门控训练")
         rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if _is_fused_adamw_ckpt(rck):
+            raise SystemExit("断点续训已中止：检测到旧版 fused AdamW 实验断点，现已统一使用标准 AdamW，请从底座权重开启新任务")
         if rck.get("data_source") != TRAIN_DATA_SOURCE:
             raise SystemExit("断点数据来源不匹配，请重新开始门控训练")
         if rck.get("det_name") and rck["det_name"] != det_path.name:
@@ -195,12 +218,12 @@ def main():
     if base_is_mask4:
         old = fg.metrics_at(base_model, pos_va, neg_va, old_thr,
                             mask4=True, pos_meta=pos_va_meta, neg_meta=neg_va_meta,
-                            amp_dtype=amp_dtype)
+                            amp_dtype=amp_dtype, workers=args.workers)
     else:
         pos_va_leg = sorted((root / "pos" / "val_legacy").glob("*.jpg")) or pos_va
         neg_va_leg = sorted((root / "neg" / "val_legacy").glob("*.jpg")) or neg_va
         old = fg.metrics_at(base_model, pos_va_leg, neg_va_leg, old_thr,
-                            mask4=False, amp_dtype=amp_dtype)
+                            mask4=False, amp_dtype=amp_dtype, workers=args.workers)
     old["model"] = base.name
     del base_model
     if torch.cuda.is_available():
@@ -240,10 +263,10 @@ def main():
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     dl = fg.DataLoader(fg.GateSet(train_items, True, mask4=True, meta_map=train_meta),
                        batch_size=args.batch, sampler=sampler,
-                       num_workers=args.workers, pin_memory=True, drop_last=True)
+                       num_workers=args.workers, pin_memory=True, drop_last=True,
+                       persistent_workers=True)
     amp_label = ("bf16" if amp_dtype == torch.bfloat16 else "fp16") if use_amp else False
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
-    log(f"GATE_AMP mode={amp_label}")
     best = best_state = None
     start_ep = 1
     total_epochs = args.epochs
@@ -282,6 +305,7 @@ def main():
             epoch_f.write_text("", encoding="utf-8")
         except OSError:
             pass
+    log(f"GATE_AMP mode={amp_label} workers={args.workers} persistent_workers=True")
     t0 = time.time()
     for ep in range(start_ep, total_epochs + 1):
         model.train()
@@ -307,8 +331,8 @@ def main():
             tot += float(loss.detach()) * len(x)
             n += len(x)
         sched.step()
-        sp_e = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype)
-        sn_e = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype)
+        sp_e = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype, workers=args.workers)
+        sn_e = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype, workers=args.workers)
         pr50 = float((sp_e < 0.5).mean()) if len(sp_e) else 0.0
         nb50 = float((sn_e >= 0.5).mean()) if len(sn_e) else 0.0
         ba50 = (pr50 + nb50) / 2
@@ -386,10 +410,11 @@ def main():
             }, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
             log(f"GATE_CKPT_SAVE_SKIP {e}")
+    del dl
     if best_state is not None:
         model.load_state_dict(best_state)
-    sp = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype)
-    sn = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype)
+    sp = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype, workers=args.workers)
+    sn = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype, workers=args.workers)
     cands = []
     for thr in np.arange(0.05, 0.96, 0.01):
         pr = float((sp < thr).mean()) if len(sp) else 0.0
@@ -400,8 +425,7 @@ def main():
         ok = [c for c in cands if c[1] >= args.thr_min_recall]
     best_c = max(ok or cands, key=lambda c: (c[3], c[1], c[2]))
     thr = best_c[0]
-    new = fg.metrics_at(model, pos_va, neg_va, thr, mask4=True,
-                        pos_meta=pos_va_meta, neg_meta=neg_va_meta, amp_dtype=amp_dtype)
+    new = fg.metrics_from_scores(sp, sn, thr)
 
     old_flat = {"pos_recall": old["pos_recall"],
                 "neg_block": old["neg_block"],
@@ -444,6 +468,7 @@ def main():
     result = {"target": "gate", "base": str(base), "weights": str(saved),
               "target_out": str(out), "saved_to_out": bool(validated),
               "epochs": args.epochs, "lr": args.lr, "workers": args.workers,
+              "persistent_workers": True,
               "from_imagenet": bool(args.from_imagenet),
               "det": str(det_path),
               "min_balanced_acc": args.min_balanced_acc,

@@ -240,7 +240,7 @@ def _cfg_label(cfg):
                 f" · {cfg.get('epochs')}轮{cm_txt}）").strip()
     return (f"{cfg.get('name', '')} {out} 增量"
             f"（{cfg.get('arch', '')} · {cfg.get('base') or '当前权重'} 起点"
-            f" · {cfg.get('epochs')}轮{cm_txt} · workers={cfg.get('workers', 0)}）").strip()
+            f" · {cfg.get('epochs')}轮{cm_txt} · workers={cfg.get('workers', 2)}）").strip()
 
 
 def _train_cfg(ctx, target, mode="finetune", epochs=None, close_mosaic_pct=None, lr=None):
@@ -1779,7 +1779,7 @@ def _run_single_step(ctx, target, log_path, eval_json, cfg, release_train=True):
     _export_training_snapshots()
     out_path = ctx["models"] / cfg["out"]
     script = ctx["scan3"] / cfg["script"]
-    workers = str(cfg.get("workers", 0))
+    workers = str(cfg.get("workers", 2))
     mode = cfg.get("mode", "finetune")
     cmd = [str(ctx["venv_python"]), "-u", str(script),
            "--pos", str(_pos_manifest()), "--neg", str(_neg_manifest()),

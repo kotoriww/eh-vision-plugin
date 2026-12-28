@@ -26,7 +26,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
-from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 from torchvision.models import ConvNeXt_Base_Weights, convnext_base
@@ -669,15 +668,7 @@ class DualPoseAttrNet(nn.Module):
         self.head_g = nn.Linear(1024, 1)
 
     def _run(self, backbone, x):
-        feats = backbone[0]
-        if self.training and torch.is_grad_enabled():
-            for i, layer in enumerate(feats):
-                if i == 0 or not x.requires_grad:
-                    x = layer(x)
-                else:
-                    x = checkpoint(layer, x, use_reentrant=False)
-        else:
-            x = feats(x)
+        x = backbone[0](x)
         x = backbone[1](x)
         return torch.flatten(x, 1)
 
@@ -689,31 +680,47 @@ class DualPoseAttrNet(nn.Module):
         return self.head_h(f), self.head_t(f), self.head_c(f), self.head_g(f).squeeze(1)
 
 
-def evaluate(model, items, tag="", batch=16, *, amp_dtype=torch.float16):
+def evaluate(model, items, tag="", batch=16, *, amp_dtype=torch.float16, workers=2):
     if not items:
         return {"tag_ok": 0, "total": 0, "tag_acc": 0.0, "heads": {}}
     model.eval()
     tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize(*NORM)])
     ph, pt, pb, pf, pg = [], [], [], [], []
     use_amp = torch.cuda.is_available()
+
+    def _load_one(it):
+        with Image.open(it["pathA"]) as im:
+            xa = tf(letterbox(im.convert("RGB"), SIZE_A))
+        with Image.open(it["pathB"]) as im:
+            xb = tf(letterbox(im.convert("RGB"), SIZE_B))
+        return xa, xb, torch.tensor(it["pose"], dtype=torch.float32)
+
+    def _run_batch(loaded):
+        xas, xbs, ps = zip(*loaded)
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            h, t, c, g = model(torch.stack(xas).to(ct.DEV),
+                               torch.stack(xbs).to(ct.DEV),
+                               torch.stack(ps).to(ct.DEV))
+        ph.append(torch.softmax(h.float(), 1).cpu().numpy())
+        pt.append(torch.softmax(t.float(), 1).cpu().numpy())
+        pb.append(torch.softmax(c.float()[:, :3], 1).cpu().numpy())
+        pf.append(torch.sigmoid(c.float()[:, 3]).cpu().numpy())
+        pg.append(torch.sigmoid(g.float()).cpu().numpy())
+
+    n_workers = max(0, int(workers))
+    chunks = [items[s:s + batch] for s in range(0, len(items), batch)]
     with torch.inference_mode():
-        for s in range(0, len(items), batch):
-            xas, xbs, ps = [], [], []
-            for it in items[s:s + batch]:
-                with Image.open(it["pathA"]) as im:
-                    xas.append(tf(letterbox(im.convert("RGB"), SIZE_A)))
-                with Image.open(it["pathB"]) as im:
-                    xbs.append(tf(letterbox(im.convert("RGB"), SIZE_B)))
-                ps.append(torch.tensor(it["pose"], dtype=torch.float32))
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                h, t, c, g = model(torch.stack(xas).to(ct.DEV),
-                                   torch.stack(xbs).to(ct.DEV),
-                                   torch.stack(ps).to(ct.DEV))
-            ph.append(torch.softmax(h.float(), 1).cpu().numpy())
-            pt.append(torch.softmax(t.float(), 1).cpu().numpy())
-            pb.append(torch.softmax(c.float()[:, :3], 1).cpu().numpy())
-            pf.append(torch.sigmoid(c.float()[:, 3]).cpu().numpy())
-            pg.append(torch.sigmoid(g.float()).cpu().numpy())
+        if n_workers <= 0:
+            for chunk in chunks:
+                _run_batch([_load_one(it) for it in chunk])
+        else:
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="attr-val") as pool:
+                cur_futs = [pool.submit(_load_one, it) for it in chunks[0]]
+                for idx in range(len(chunks)):
+                    loaded = [f.result() for f in cur_futs]
+                    if idx + 1 < len(chunks):
+                        cur_futs = [pool.submit(_load_one, it) for it in chunks[idx + 1]]
+                    _run_batch(loaded)
     ph, pt, pb, pf, pg = map(np.concatenate, (ph, pt, pb, pf, pg))
     heads = {k: [0, 0] for k in ("h", "t", "b", "fish", "g")}
     conf = {"h": np.zeros((4, 4), int), "t": np.zeros((2, 2), int),
@@ -792,13 +799,16 @@ def main():
     ap.add_argument("--lr", type=float, default=8e-5)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--accum", type=int, default=2)
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--soft-h", action="store_true",
                     help="跟高分支启用有序软标签（真值0.85，相邻均分），输出 v11")
     args = ap.parse_args()
+    args.workers = int(args.workers)
+    if args.workers <= 0:
+        raise SystemExit("--workers 必须为正整数（常规训练启用 persistent_workers，默认 2）")
     torch.set_num_threads(4)
     random.seed(SEED)
     np.random.seed(SEED)
@@ -822,7 +832,7 @@ def main():
     sampler = make_sampler(train_items)
     dl = DataLoader(AttrSet(train_items, True), batch_size=args.batch,
                     sampler=sampler, num_workers=args.workers, pin_memory=True,
-                    drop_last=True)
+                    drop_last=True, persistent_workers=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     warm_ep = min(2, max(0, args.epochs - 1))
     if warm_ep > 0:
@@ -905,6 +915,7 @@ def main():
             best_state = {k: v.detach().cpu().clone()
                           for k, v in model.state_dict().items()}
             log(f"  BEST ep{ep} tag_acc={m['tag_acc']:.4f}")
+    del dl
     if best_state is None:
         best_state = model.state_dict()
     model.load_state_dict(best_state)
