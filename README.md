@@ -54,10 +54,10 @@ Windows Task Scheduler runs the Web service without a window in the current user
 
 - The training dialog offers incremental fine-tuning and full retraining for each model. **Train all** runs the detector, gate, and attribute models in that order. The browser remembers each action's epoch count (1–500).
 - Both detector actions support a configurable mosaic annealing percentage of 0–50%, with a default of 15%. The console passes the rounded number of epochs to `--close-mosaic`. A value of 0 disables annealing.
-- On GPUs with native BF16 support, all three models use BF16 for training and per-epoch validation. The detector sets AdamW's `warmup_bias_lr` to 0.0. A training loss of NaN or infinity stops the job and records an error in its log.
+- On GPUs with native BF16 support, all three models use BF16 for training and per-epoch validation. The detector uses FP32 for its separate release evaluation and sets AdamW's `warmup_bias_lr` to 0.0 for training. A training loss of NaN or infinity stops the job and records a structured `*_NONFINITE` error in its log.
 - The console shows live training logs, sample counts, per-epoch metrics, and progress. A candidate model that passes validation can be hot-swapped from the console. The service backs up the active configuration before publishing and restores it if the new model fails to load.
 - The console can display the fixed validation sets and preview the effects of filling gaps or rebuilding them before applying the changes.
-- The Web training console reads sample manifests and fixed validation sets from SQLite. Extra sampling for detector and attribute training comes from their respective hard-example flags in the manifest. Candidate weights are evaluated on the held-out validation data. An older checkpoint can be resumed when its data source can be verified against the current manifest workflow.
+- The Web workbench uses SQLite (`webapp/eh_state.db`) for training samples, validation split management, experiment fingerprints, and health checks. Extra sampling for detector and attribute training comes from their respective hard-example flags. Candidate weights are evaluated on the held-out validation data. Resume checks can verify older checkpoints against their original JSON fingerprints when the data matches.
 - Training logs are stored in separate, timestamped `.log` files under `scan3/studio_output/logs/`.
 
 ### Confirmation dialogs and display settings
@@ -69,7 +69,8 @@ Windows Task Scheduler runs the Web service without a window in the current user
 
 - The service keeps the ten most recent scans. Deleting a scan manually or aging it out frees unreferenced extracted files, uploads, split images, and workbench thumbnails. Files used by another saved scan or the current workbench are retained.
 - Saved annotation drafts can outlive their extracted files. Before the cache is cleared, valid older drafts are updated with image fingerprints so the service can recover annotations by image content when the archive is extracted again.
-- The service checks caches at startup and every 15 minutes thereafter. Unreferenced files in `uploads`, `splits`, and the workbench's `thumbs` cache are removed after three idle days. Sample thumbnails in `sample_thumbs` are also removed after three idle days and can be regenerated from the source images.
+- The service checks caches and runs a SQLite WAL `PASSIVE` checkpoint at startup and every 15 minutes thereafter. On clean shutdown it attempts a `TRUNCATE` checkpoint. Unreferenced files in `uploads`, `splits`, and the workbench's `thumbs` cache are removed after three idle days. Sample thumbnails in `sample_thumbs` are also removed after three idle days and can be regenerated from the source images.
+- Frontend `/static/*` asset `?v=` query parameters are stamped automatically from each file's modification time when serving HTML, preventing stale browser caches.
 - `scripts/cleanup_unused_files.py` previews known test and debug folders by default. Pass `--execute` to apply the cleanup. The script operates on `.screenshots`, `webapp/work/test_pos`, and `webapp/work/test_neg` only.
 
 ## LANraragi integration (`HighHeelCN.pm` v5.0)
