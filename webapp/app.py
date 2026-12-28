@@ -267,6 +267,10 @@ async def _lifespan(_app):
         yield
     finally:
         stopped.set()
+        try:
+            STATE_DB.checkpoint("TRUNCATE")
+        except Exception:
+            pass
 
 
 app = FastAPI(title="EH 鞋履打标工作台", lifespan=_lifespan)
@@ -3286,19 +3290,39 @@ def draft_save(req: DraftReq):
     return {"ok": True, "saved": saved, "removed": removed, "entries": len(data)}
 
 
+_STATIC_DIR = WEBAPP / "static"
+_STATIC_VER_RE = re.compile(r'(/static/([A-Za-z0-9_.-]+))\?v=[^"\'\s>]+')
+
+
+def _render_index_html() -> str:
+    """按各静态文件实际 mtime 自动注入 ?v= 版本号，避免改完前端后命中浏览器旧缓存。"""
+    html = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+    def _stamp(m):
+        url_path, fname = m.group(1), m.group(2)
+        fp = _STATIC_DIR / fname
+        try:
+            ver = int(fp.stat().st_mtime)
+        except OSError:
+            return m.group(0)
+        return f"{url_path}?v={ver}"
+
+    return _STATIC_VER_RE.sub(_stamp, html)
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
-    return (WEBAPP / "static" / "index.html").read_text(encoding="utf-8")
+    return _render_index_html()
 
 
 @app.get("/samples", response_class=HTMLResponse)
 def samples_page():
-    return (WEBAPP / "static" / "index.html").read_text(encoding="utf-8")
+    return _render_index_html()
 
 
 @app.get("/logs", response_class=HTMLResponse)
 def logs_page():
-    return (WEBAPP / "static" / "index.html").read_text(encoding="utf-8")
+    return _render_index_html()
 
 
 @app.get("/api/status")
@@ -5243,6 +5267,7 @@ health_api.register_health(app, {
     "read_pos_manifest": read_pos_manifest,
     "read_neg_manifest": read_neg_manifest,
     "split_file": lambda: studio_api.SPLIT_FILE,
+    "read_split": studio_api._read_split_raw,
     "is_training_active": studio_api.training_active,
     "is_job_running": _scan_job_running,
     "now_str": _now_str,
@@ -5456,9 +5481,13 @@ def _maintain_work_caches():
                  summary=f"清理 {removed} 个文件或目录 · 释放 {sum(b for _, b in counts) / 2**20:.1f} MiB")
 
 
+def _checkpoint_state_db():
+    STATE_DB.checkpoint("PASSIVE")
+
+
 def _work_cache_worker(stopped):
     while not stopped.is_set():
-        for maintenance in (_maintain_work_caches, _purge_sample_trash):
+        for maintenance in (_maintain_work_caches, _purge_sample_trash, _checkpoint_state_db):
             try:
                 maintenance()
             except Exception as e:

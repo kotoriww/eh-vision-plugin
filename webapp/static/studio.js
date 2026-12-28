@@ -1610,7 +1610,7 @@ function renderTrainEval(ev) {
   const old = ev.old, nw = ev.new;
   const keys = Object.keys(nw).filter((k) => typeof nw[k] === "number"
     && !k.endsWith("_total") && !k.endsWith("_n")
-    && Object.prototype.hasOwnProperty.call(old, k));
+    && Object.prototype.hasOwnProperty.call(old, k) && old[k] != null);
   let html = `<table><thead><tr><th>指标</th><th>旧版</th><th>新版</th><th>变化</th></tr></thead><tbody>`;
   for (const k of keys) {
     if (!METRIC_NAMES[k]) continue;
@@ -1673,7 +1673,7 @@ function renderTrainEpochs(target, rows) {
   const primary = EPOCH_PRIMARY[target];
   let bestEp = null, bestV = -Infinity;
   for (const r of rows) {
-    const v = Number(r[primary]);
+    const v = Number(r[primary] ?? NaN);
     if (isFinite(v) && v > bestV) { bestV = v; bestEp = r.epoch; }
   }
   const oldScroll = box.querySelector(".train-epoch-scroll");
@@ -1690,7 +1690,7 @@ function renderTrainEpochs(target, rows) {
     const isBest = r.epoch === bestEp;
     html += `<tr${isBest ? ' class="best"' : ""}><td>${r.epoch}${isBest ? " ★" : ""}</td>`;
     for (const [k] of cols) {
-      html += `<td>${fmtEpochVal(k, Number(r[k]))}</td>`;
+      html += `<td>${fmtEpochVal(k, Number(r[k] ?? NaN))}</td>`;
     }
     html += "</tr>";
   }

@@ -10,6 +10,7 @@
 - 保存 models/attr_cnn_v10.pt
 """
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -162,21 +163,17 @@ def extract_persons(res):
     return out
 
 
-def build_data(rebuild=False, smoke=False):
+def build_data(rebuild=False, smoke=False, db_path=None):
     meta_f = ATTR_DIR / "meta.json"
-    pos = load_json(POS / "tags.json")
-    split = load_json(SPLIT_F)
+    pos = pm.load_manifest_or_db(POS / "tags.json", "pos", db_path=db_path)
+    split = pm.load_split_or_db(SPLIT_F, db_path=db_path)
     val_rels = set(split.get("pos_val") or [])
     if not val_rels:
-        raise SystemExit("缺少 flagship_split.json")
-    stamp_parts = [pm.TRAIN_DATA_SOURCE]
-    for _fp in (POS / "tags.json", SPLIT_F):
-        try:
-            _st = _fp.stat()
-            stamp_parts.append(f"{_st.st_mtime_ns}:{_st.st_size}")
-        except OSError:
-            stamp_parts.append("missing")
-    stamp = "|".join(stamp_parts)
+        raise SystemExit("缺少固定验证集切分（val_splits / flagship_split.json）")
+    source = (str(POS.resolve()), pos, split)
+    digest = hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True,
+                                       separators=(",", ":")).encode("utf-8")).hexdigest()
+    stamp = f"{pm.TRAIN_DATA_SOURCE}|{digest}"
     if meta_f.exists() and not rebuild and not smoke:
         old = load_json(meta_f)
         if (old.get("stamp") == stamp and old.get("smoke") is False
@@ -388,7 +385,7 @@ class DualPoseAttrNet(nn.Module):
         return self.head_h(f), self.head_t(f), self.head_c(f), self.head_g(f).squeeze(1)
 
 
-def evaluate(model, items, tag="", batch=16):
+def evaluate(model, items, tag="", batch=16, *, amp_dtype=torch.float16):
     if not items:
         return {"tag_ok": 0, "total": 0, "tag_acc": 0.0, "heads": {}}
     model.eval()
@@ -404,7 +401,7 @@ def evaluate(model, items, tag="", batch=16):
                 with Image.open(it["pathB"]) as im:
                     xbs.append(tf(letterbox(im.convert("RGB"), SIZE_B)))
                 ps.append(torch.tensor(it["pose"], dtype=torch.float32))
-            with torch.amp.autocast("cuda", enabled=use_amp):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 h, t, c, g = model(torch.stack(xas).to(ct.DEV),
                                    torch.stack(xbs).to(ct.DEV),
                                    torch.stack(ps).to(ct.DEV))

@@ -14,6 +14,7 @@
 import csv
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -65,11 +66,12 @@ _NEG_ROOT_FN = lambda: NEG_ROOT
 
 
 def _export_training_snapshots():
-    """训练启动前自动将 SQLite 样本清单导出为只读 tags.json 快照供训练脚本读取。"""
-    if callable(_EXPORT_POS_FN):
-        _EXPORT_POS_FN()
-    if callable(_EXPORT_NEG_FN):
-        _EXPORT_NEG_FN()
+    """SQLite 模式直接读取样本，文件模式沿用现有导出入口。"""
+    if _STATE_DB is None:
+        if callable(_EXPORT_POS_FN):
+            _EXPORT_POS_FN()
+        if callable(_EXPORT_NEG_FN):
+            _EXPORT_NEG_FN()
 
 
 def _pos_root() -> Path:
@@ -936,7 +938,7 @@ def _read_split_raw():
 
 def _save_split_raw(new_split: dict):
     if _STATE_DB is not None:
-        _STATE_DB.save_val_split(SPLIT_FILE, new_split, export_json=True)
+        _STATE_DB.save_val_split(SPLIT_FILE, new_split, export_json=False)
         return
     SPLIT_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp_f = SPLIT_FILE.with_name(f"{SPLIT_FILE.name}.{uuid.uuid4().hex[:8]}.tmp")
@@ -1014,7 +1016,7 @@ def _split_info():
     neg_missing = ana["missing_neg_val"]
     hist = list(split.get("history") or [])
     return {
-        "exists": SPLIT_FILE.exists(),
+        "exists": _read_split_raw() is not None,
         "version": int(split.get("version") or 1),
         "seed": int(split.get("seed") or 31),
         "val_ratio": float(split.get("val_ratio") or 0.12),
@@ -1043,7 +1045,7 @@ def _split_info():
 
 
 def _backup_split_file(old_ver: int) -> str:
-    if not SPLIT_FILE.exists():
+    if _STATE_DB is not None or not SPLIT_FILE.exists():
         return ""
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     cand = SPLIT_FILE.with_name(f"flagship_split_v{old_ver}_{ts}.bak.json")
@@ -1063,7 +1065,7 @@ def _plan_split_operation(action: str, scope: str = "both", val_ratio=None, seed
 
     ana = _split_analysis()
     old = ana["split"]
-    exists = SPLIT_FILE.exists()
+    exists = _read_split_raw() is not None
     old_ver = int(old.get("version") or 1) if exists else 0
     new_ver = old_ver + 1 if exists else 1
     eff_seed = int(seed if seed is not None else (old.get("seed") or 31))
@@ -1344,16 +1346,8 @@ def _update_split_incremental(reason="manual"):
         cur_neg_rels = sorted({r for r, _ in _neg_items()})
         cur_neg_set = set(cur_neg_rels)
 
-        # 备份旧考卷，方便随时回退
-        backup_name = ""
-        if SPLIT_FILE.exists():
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup = SPLIT_FILE.with_name(f"flagship_split_v{old_ver}_{ts}.bak.json")
-            try:
-                shutil.copy2(SPLIT_FILE, backup)
-                backup_name = backup.name
-            except Exception:
-                pass
+        # SQLite 已在 val_split_history 留存版本历史；仅非 DB 模式保留文件备份
+        backup_name = _backup_split_file(old_ver)
 
         # 正样本考卷：保留仍在清单中的旧 pos_val，仅从新增候选池按比例追加
         old_pos_val = [r for r in (old.get("pos_val") or []) if r in cur_pos_set]
@@ -1464,6 +1458,38 @@ def _log_tail(path, n=60):
         return "\n".join(lines[-n:])
     except Exception:
         return ""
+
+
+def _training_exit_error(log_path, code):
+    prefixes = ("DET_NONFINITE ", "GATE_NONFINITE ", "ATTR_NONFINITE ")
+    err_prefixes = (
+        "FloatingPointError: 检测器", "RuntimeError: 检测器",
+        "FloatingPointError: 门控", "RuntimeError: 门控",
+        "FloatingPointError: 属性", "RuntimeError: 属性",
+    )
+    for line in reversed(_log_tail(log_path, n=120).splitlines()):
+        for prefix in prefixes:
+            if line.startswith(prefix):
+                try:
+                    event = json.loads(line[len(prefix):])
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and isinstance(event.get("message"), str):
+                    return event["message"]
+        if line.startswith(err_prefixes) and "NaN/Inf" in line:
+            return line.split(": ", 1)[1]
+    return f"训练进程退出码 {code}"
+
+
+def _json_safe_status(value):
+    """用 null 表示无法序列化的训练指标，保留其余状态和日志。"""
+    if isinstance(value, dict):
+        return {key: _json_safe_status(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_status(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 DET_EPOCH_COLS = {
@@ -1705,7 +1731,7 @@ def _det_epochs(ctx, mode="finetune", since=0.0):
             for rec in csv.DictReader(f):
                 try:
                     ep = int(float(rec.get("epoch", "")))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
                 row = {"epoch": ep}
                 for src, dst in DET_EPOCH_COLS.items():
@@ -1761,6 +1787,8 @@ def _run_single_step(ctx, target, log_path, eval_json, cfg, release_train=True):
            "--out", str(out_path), "--eval-json", str(eval_json),
            "--cache", str(ctx.get("scan3_work", ctx["scan3"]) / "studio_cache"),
            "--epochs", str(cfg["epochs"]), "--workers", workers]
+    if _STATE_DB is not None:
+        cmd.extend(["--db", str(_STATE_DB.db_path)])
     if target == "det":
         cmd.extend(["--run-name", _det_run_name(mode)])
     else:
@@ -1803,7 +1831,7 @@ def _run_single_step(ctx, target, log_path, eval_json, cfg, release_train=True):
                     if TRAIN.get("cancelled"):
                         TRAIN["error"] = "已手动取消训练"
                     elif code != 0:
-                        TRAIN["error"] = f"训练进程退出码 {code}"
+                        TRAIN["error"] = _training_exit_error(log_path, code)
                     else:
                         TRAIN["eval"] = _read_eval(
                             target, started=TRAIN["started"], expected_out=out_path.name,
@@ -2088,12 +2116,6 @@ def register_studio(app, ctx):
 
         if req.sample_type == "negative":
             neg_root = _neg_root()
-            neg_manifest = _neg_manifest()
-            busy = (_manifest_locked(neg_manifest)
-                    or _manifest_locked(neg_manifest.with_suffix(".csv")))
-            if busy:
-                raise HTTPException(status_code=423,
-                                    detail=f"负样本清单被占用，已取消保存：{busy}")
             dst = neg_root / "studio" / f"{sid}{suffix}"
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
@@ -2146,12 +2168,6 @@ def register_studio(app, ctx):
             if labels["fish"] == 1:
                 tags.append("鱼嘴")
         pos_root = _pos_root()
-        pos_manifest = _pos_manifest()
-        busy = (_manifest_locked(pos_manifest)
-                or _manifest_locked(pos_manifest.with_suffix(".csv")))
-        if busy:
-            raise HTTPException(status_code=423,
-                                detail=f"正样本清单被占用，已取消保存：{busy}")
         dst = pos_root / "studio" / f"{sid}{suffix}"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -2223,7 +2239,7 @@ def register_studio(app, ctx):
                 candidate_models[t] = _release_candidate(ctx, t, active_models)[0].name
             except HTTPException:
                 continue
-        return {"ok": True, "counts": _counts(),
+        status = {"ok": True, "counts": _counts(),
                 "training": {"active": tstate["active"], "target": target,
                              "mode": mode,
                              "label": label,
@@ -2260,6 +2276,7 @@ def register_studio(app, ctx):
                     "close_mosaic_pct": CLOSE_MOSAIC_PCT_DEFAULT,
                 },
                 "split": _split_info()}
+        return _json_safe_status(status)
 
     @app.post("/api/studio/train")
     def studio_train(req: TrainReq):
@@ -2839,8 +2856,8 @@ def register_studio(app, ctx):
 
     # 首次升级自动执行一次（v1 -> v2：增量追加新增正样本并冻结 neg_val）
     try:
-        _cur_split = _read_split_raw() or {}
-        if SPLIT_FILE.exists() and (
+        _cur_split = _read_split_raw()
+        if isinstance(_cur_split, dict) and (
             int(_cur_split.get("version") or 1) < 2
             or not bool(_cur_split.get("neg_val"))
         ):

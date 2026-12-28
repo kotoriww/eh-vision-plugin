@@ -22,6 +22,11 @@ def log(*a, **k):
     print(*a, **k)
 
 
+def log_nonfinite(message, **details):
+    log("ATTR_NONFINITE", json.dumps(
+        {"message": message, **details}, ensure_ascii=False, allow_nan=False))
+
+
 def flat_metrics(m):
     heads = m.get("heads") or {}
     out = {"tag_acc": float(m.get("tag_acc", 0.0))}
@@ -55,7 +60,7 @@ def train(args):
     thresholds = ck.get("thresholds", {"conf": 0.5, "margin": 0.05,
                                        "g": 0.5, "fish": 0.5})
 
-    meta = fa.build_data(rebuild=False, smoke=False)
+    meta = fa.build_data(rebuild=False, smoke=False, db_path=getattr(args, "db", ""))
     train_items, val_items = meta["train"], meta["val"]
     if not train_items or not val_items:
         raise SystemExit("属性训练/验证集为空")
@@ -73,7 +78,10 @@ def train(args):
     base_model = fa.DualPoseAttrNet(pretrained=False)
     base_model.load_state_dict(compare_ck["model"])
     base_model = base_model.to(ct.DEV)
-    old_eval = fa.evaluate(base_model, val_items, "base")
+    use_amp = torch.cuda.is_available()
+    use_bf16 = use_amp and torch.cuda.is_bf16_supported(including_emulation=False)
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    old_eval = fa.evaluate(base_model, val_items, "base", amp_dtype=amp_dtype)
     old_flat = flat_metrics(old_eval)
     del base_model
     if compare_ck is not ck:
@@ -113,8 +121,9 @@ def train(args):
             opt, T_max=max(1, args.epochs), eta_min=eta_min)
     log(f"ATTR_SCHED lr={args.lr} warmup={warm_ep} epochs={args.epochs} "
         f"eta_min={eta_min} from_imagenet={args.from_imagenet}")
-    use_amp = torch.cuda.is_available()
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    amp_label = ("bf16" if amp_dtype == torch.bfloat16 else "fp16") if use_amp else False
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    log(f"ATTR_AMP mode={amp_label}")
     best = best_state = None
     best_ep = 0
     start_ep = 1
@@ -164,12 +173,12 @@ def train(args):
         tot = n = 0
         pending = 0
         opt.zero_grad(set_to_none=True)
-        for xa, xb, pose, y in dl:
+        for batch_i, (xa, xb, pose, y) in enumerate(dl, 1):
             xa = xa.to(ct.DEV, non_blocking=True)
             xb = xb.to(ct.DEV, non_blocking=True)
             pose = pose.to(ct.DEV, non_blocking=True)
             y = y.to(ct.DEV, non_blocking=True)
-            with torch.amp.autocast("cuda", enabled=use_amp):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 h, t, c, g = model(xa, xb, pose)
                 mh, mt, mb = y[:, 0] >= 0, y[:, 1] >= 0, y[:, 2] >= 0
                 if mh.any():
@@ -203,6 +212,19 @@ def train(args):
                 lg = nn.functional.binary_cross_entropy_with_logits(
                     g, y[:, 4].float())
                 loss = (lh + lt + lb + lf + lg) / args.accum
+            if not torch.isfinite(loss).all().item():
+                message = f"属性第 {ep} 轮第 {batch_i} 批损失包含 NaN/Inf，训练已中止"
+                log_nonfinite(
+                    message, phase="train", epoch=ep, batch=batch_i,
+                    loss=f"{float(loss.detach()) * args.accum:.7g}",
+                    loss_items={"lh": f"{float(lh.detach()):.7g}", "lt": f"{float(lt.detach()):.7g}",
+                                "lb": f"{float(lb.detach()):.7g}", "lf": f"{float(lf.detach()):.7g}",
+                                "lg": f"{float(lg.detach()):.7g}"},
+                    amp=amp_label,
+                    grad_scale=f"{scaler.get_scale():.7g}" if scaler.is_enabled() else None,
+                    lr=[f"{float(grp['lr']):.7g}" for grp in opt.param_groups],
+                )
+                raise FloatingPointError(message)
             scaler.scale(loss).backward()
             pending += 1
             if pending % args.accum == 0:
@@ -217,7 +239,7 @@ def train(args):
             scaler.update()
             opt.zero_grad(set_to_none=True)
         sched.step()
-        m = fa.evaluate(model, val_items, f"ep{ep}")
+        m = fa.evaluate(model, val_items, f"ep{ep}", amp_dtype=amp_dtype)
         flat = flat_metrics(m)
         row = {"epoch": ep, "total": total_epochs,
                "loss": round(tot / max(n, 1), 4),
@@ -274,7 +296,7 @@ def train(args):
         best_state = {k: v.detach().cpu().clone()
                       for k, v in model.state_dict().items()}
     model.load_state_dict(best_state)
-    final = fa.evaluate(model, val_items, "best")
+    final = fa.evaluate(model, val_items, "best", amp_dtype=amp_dtype)
     new_flat = flat_metrics(final)
 
     tol = args.acc_tol
@@ -361,6 +383,7 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--eval-json", required=True)
+    ap.add_argument("--db", default="", help="SQLite 状态库路径（默认 webapp/eh_state.db）")
     ap.add_argument("--cache", default="")
     ap.add_argument("--epochs", type=int, default=15)
     ap.add_argument("--lr", type=float, default=2e-5)

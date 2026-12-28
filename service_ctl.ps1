@@ -172,7 +172,7 @@ switch ($Action) {
         if ($listenPid -eq 0 -and (!$task -or $task.State -ne 'Running')) {
             # Launch PowerShell without a console from the GUI interpreter.
             $launch = 'import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:], creationflags=subprocess.CREATE_NO_WINDOW))'
-            $powerShell = Join-Path $PSHOME 'powershell.exe'
+            $powerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
             $arguments = '-c "{0}" "{1}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{2}" -Action run -Service {3}' -f $launch, $powerShell, $PSCommandPath, $Service
             $taskAction = New-ScheduledTaskAction -Execute $Pythonw `
                 -Argument $arguments -WorkingDirectory $Root

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """使用 Web 样本清单微调或重训检测器，按留出集 mAP 和召回率验收。"""
 import argparse
+from copy import copy
 import gc
 import json
 import random
@@ -12,9 +13,12 @@ import torch
 import yaml
 from PIL import Image, ImageOps
 from ultralytics import YOLO
+import ultralytics.engine.validator as _u_val
+from ultralytics.models.yolo.detect import DetectionTrainer, DetectionValidator
 
 import flagship_det_v4 as fd
 from model_cleanup import prune_models
+import pos_manifest as pm
 from pos_manifest import DETECTOR_DATA_SOURCE_FILE, TRAIN_DATA_SOURCE, checkpoint_uses_sample_manifests
 from project_paths import LEGACY_WORK, SCAN3
 
@@ -25,6 +29,103 @@ MAX_SIDE = fd.MAX_SIDE
 def log(*a, **k):
     k.setdefault("flush", True)
     print(*a, **k)
+
+
+class BF16DetectionValidator(DetectionValidator):
+    """训练期每轮验证统一走 BF16，避免 Ultralytics 默认回落到 FP16 引发验证溢出。"""
+
+    def _use_bf16(self, device=None) -> bool:
+        dev = device if device is not None else getattr(self, "device", None)
+        dev_type = getattr(dev, "type", str(dev or "")).split(":", 1)[0]
+        return (getattr(self, "training", False)
+                and getattr(self.args, "amp", None) == "bf16"
+                and dev_type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_bf16_supported(including_emulation=False))
+
+    def preprocess(self, batch):
+        if self._use_bf16():
+            batch = self.preprocess_targets(batch)
+            batch["img"] = batch["img"].to(self.device, non_blocking=True)
+            batch["img"] = batch["img"].bfloat16().div_(255)
+            return batch
+        return super().preprocess(batch)
+
+    def __call__(self, trainer=None, model=None):
+        if (trainer is not None
+                and getattr(self.args, "amp", None) == "bf16"
+                and getattr(trainer.device, "type", "") == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_bf16_supported(including_emulation=False)):
+            orig_autocast = _u_val.autocast
+
+            def _bf16_autocast(enabled, device="cuda"):
+                if enabled is True:
+                    return orig_autocast(torch.bfloat16, device=device)
+                return orig_autocast(enabled, device=device)
+
+            _u_val.autocast = _bf16_autocast
+            try:
+                return super().__call__(trainer=trainer, model=model)
+            finally:
+                _u_val.autocast = orig_autocast
+        return super().__call__(trainer=trainer, model=model)
+
+
+class DetectorTrainer(DetectionTrainer):
+    def preprocess_batch(self, batch):
+        self.batch_number += 1
+        self.batch_files = batch.get("im_file", ())
+        self.batch_box_count = len(batch["cls"])
+        return super().preprocess_batch(batch)
+
+    def get_validator(self):
+        self.loss_names = "box_loss", "cls_loss", "dfl_loss"
+        return BF16DetectionValidator(
+            self.test_loader, save_dir=self.save_dir,
+            args=copy(self.args), _callbacks=self.callbacks,
+        )
+
+
+def reset_batch_number(trainer):
+    trainer.batch_number = 0
+
+
+def log_nonfinite(message, **details):
+    log("DET_NONFINITE", json.dumps(
+        {"message": message, **details}, ensure_ascii=False, allow_nan=False))
+
+
+def check_resume_optimizer(checkpoint):
+    optimizer = (checkpoint or {}).get("optimizer") or {}
+    for param, state in optimizer.get("state", {}).items():
+        for slot, value in state.items():
+            if isinstance(value, torch.Tensor) and value.is_floating_point():
+                if not torch.isfinite(value).all().item():
+                    message = "检测器断点的优化器状态包含 NaN/Inf，请从起点权重重新训练"
+                    log_nonfinite(message, phase="resume", parameter=str(param), slot=slot)
+                    raise RuntimeError(message)
+
+
+def check_training_loss(trainer):
+    loss = trainer.loss
+    if loss is not None and not torch.isfinite(loss).all().item():
+        epoch = trainer.epoch + 1
+        batch_number = trainer.batch_number
+        message = f"检测器第 {epoch} 轮第 {batch_number} 批损失包含 NaN/Inf，训练已中止"
+        scaler = trainer.scaler
+        log_nonfinite(
+            message, phase="train", epoch=epoch, batch=batch_number,
+            loss=f"{float(loss):.7g}",
+            loss_items={name: f"{float(value):.7g}" for name, value in
+                        trainer.label_loss_items(trainer.loss_items).items()},
+            amp=trainer.args.amp if trainer.amp else False,
+            grad_scale=f"{scaler.get_scale():.7g}" if scaler.is_enabled() else None,
+            lr=[f"{float(group['lr']):.7g}" for group in trainer.optimizer.param_groups],
+            box_count=trainer.batch_box_count,
+            batch_images=[Path(name).name for name in trainer.batch_files],
+        )
+        raise FloatingPointError(message)
 
 
 def relocate_resume_dataset(data_yaml: Path) -> None:
@@ -84,11 +185,11 @@ def yolo_lines(boxes, w, h):
     return out
 
 
-def collect_rows(pos_manifest):
-    """读取正样本清单及其检测难例标记。"""
+def collect_rows(pos_manifest, db_path=""):
+    """读取正样本清单及其检测难例标记（优先 SQLite）。"""
     pos_rows = []
     stats = {"no_box": 0, "missing": 0, "no_box_rels": []}
-    for rel, e in fd.load_json(Path(pos_manifest)).items():
+    for rel, e in pm.load_manifest_or_db(pos_manifest, "pos", db_path=db_path).items():
         if not isinstance(e, dict):
             continue
         boxes = e.get("boxes") or []
@@ -112,6 +213,7 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--eval-json", required=True)
+    ap.add_argument("--db", default="", help="SQLite 状态库路径（默认 webapp/eh_state.db）")
     ap.add_argument("--cache", default="")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--batch", type=int, default=2)
@@ -159,11 +261,11 @@ def main():
     if not compare_to.exists():
         raise SystemExit(f"缺少对比权重 {compare_to}")
 
-    split = fd.load_json(fd.SPLIT_F)
+    split = pm.load_split_or_db(fd.SPLIT_F, db_path=args.db)
     val_rels = set(split.get("pos_val") or [])
     if not val_rels:
-        raise SystemExit("缺少 flagship_split.json")
-    pos_rows, pos_stats = collect_rows(args.pos)
+        raise SystemExit("缺少固定验证集切分（val_splits / flagship_split.json）")
+    pos_rows, pos_stats = collect_rows(args.pos, db_path=args.db)
     log(f"DET_POS_STATS rows={len(pos_rows)} no_box={pos_stats['no_box']} "
         f"missing={pos_stats['missing']}")
     if pos_stats["no_box"]:
@@ -188,7 +290,7 @@ def main():
             old_hard_dup[x["rel"]] = old_hard_dup.get(x["rel"], 0) + 1
     old_hard_extra = sum(old_hard_dup.values())
     neg_root = Path(args.neg).parent
-    neg_manifest = fd.load_json(Path(args.neg))
+    neg_manifest = pm.load_manifest_or_db(args.neg, "neg", db_path=args.db)
     neg_rows = [{"rel": r, "path": str(neg_root / r)}
                 for r, e in (neg_manifest.items() if isinstance(neg_manifest, dict) else [])
                 if not (isinstance(e, dict) and e.get("has_shoe"))
@@ -213,6 +315,8 @@ def main():
             raise SystemExit(f"断点续训失败：缺少 {ds / 'data.yaml'}")
         if not checkpoint_uses_sample_manifests(last_pt, ds):
             raise SystemExit("旧断点无法确认只使用样本清单，请重新开始检测器训练")
+        model = YOLO(str(last_pt))
+        check_resume_optimizer(model.ckpt)
         relocate_resume_dataset(ds / "data.yaml")
         pos_cnt = len(list((ds / "images" / "train").glob("p*.jpg")))
         neg_train_copies = len(list((ds / "images" / "train").glob("n*.jpg")))
@@ -290,7 +394,12 @@ def main():
         plan = [(row, "train") for row in neg_train] + [(row, "val") for row in neg_val]
         nidx = 0
         neg_failed = 0
-        for row, part in plan:
+        if plan:
+            log(f"DET_NEG_BUILD_START train={len(neg_train)} val={len(neg_val)}")
+        for done, (row, part) in enumerate(plan):
+            if done and done % 200 == 0:
+                log(f"DET_NEG_BUILD_PROGRESS {done}/{len(plan)} "
+                    f"written={nidx} failed={neg_failed}")
             try:
                 im = load_resized(row["path"])
             except Exception as ex:
@@ -340,18 +449,23 @@ def main():
     patience = args.epochs if args.patience < 0 else args.patience
     close_mosaic = (min(3, max(0, args.epochs // 3))
                     if args.close_mosaic < 0 else args.close_mosaic)
-    if args.resume:
-        model = YOLO(str(last_pt))
-        model.train(resume=True, data=str(ds / "data.yaml"), save_dir=str(run_dir))
-    else:
+    if not args.resume:
         model = YOLO(str(base))
+    model.add_callback("on_train_epoch_start", reset_batch_number)
+    model.add_callback("on_train_batch_end", check_training_loss)
+    if args.resume:
+        model.train(trainer=DetectorTrainer, resume=True,
+                    data=str(ds / "data.yaml"), save_dir=str(run_dir))
+    else:
+        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported(including_emulation=False)
+        amp_mode = "bf16" if use_bf16 else True
         model.train(
-            data=str(ds / "data.yaml"), epochs=args.epochs, imgsz=args.imgsz,
-            batch=args.batch, nbs=args.nbs, device=0, workers=args.workers, amp=True,
+            trainer=DetectorTrainer, data=str(ds / "data.yaml"), epochs=args.epochs, imgsz=args.imgsz,
+            batch=args.batch, nbs=args.nbs, device=0, workers=args.workers, amp=amp_mode,
             cache=False, project=str(fd.WORK / "det_runs"),
             name=run_name, exist_ok=True,
             patience=patience, seed=fd.SEED, optimizer="AdamW",
-            lr0=args.lr, lrf=0.05, cos_lr=True, warmup_epochs=1,
+            lr0=args.lr, lrf=0.05, cos_lr=True, warmup_epochs=1, warmup_bias_lr=0.0,
             close_mosaic=close_mosaic,
             mosaic=1.0, scale=0.5, translate=0.1, fliplr=0.5, degrees=10,
             shear=2.0, perspective=0.0005, hsv_h=0.015, hsv_s=0.7, hsv_v=0.4,

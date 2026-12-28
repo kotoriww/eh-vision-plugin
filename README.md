@@ -52,11 +52,12 @@ Windows Task Scheduler runs the Web service without a window in the current user
 
 ### Incremental fine-tuning and full retraining
 
-- The training dialog offers six actions, with incremental fine-tuning and full retraining for each of the detector, gate, and attribute models. Each action remembers its epoch count (1–500) in the browser.
+- The training dialog offers incremental fine-tuning and full retraining for each model. **Train all** runs the detector, gate, and attribute models in that order. The browser remembers each action's epoch count (1–500).
 - Both detector actions support a configurable mosaic annealing percentage of 0–50%, with a default of 15%. The console passes the rounded number of epochs to `--close-mosaic`. A value of 0 disables annealing.
+- On GPUs with native BF16 support, all three models use BF16 for training and per-epoch validation. The detector sets AdamW's `warmup_bias_lr` to 0.0. A training loss of NaN or infinity stops the job and records an error in its log.
 - The console shows live training logs, sample counts, per-epoch metrics, and progress. A candidate model that passes validation can be hot-swapped from the console. The service backs up the active configuration before publishing and restores it if the new model fails to load.
 - The console can display the fixed validation sets and preview the effects of filling gaps or rebuilding them before applying the changes.
-- All three model types train from sample manifests and fixed validation sets. Extra sampling for detector and attribute training comes from their respective hard-example flags in the manifest. Candidate weights are evaluated on the held-out validation data. An older checkpoint can be resumed when its data source can be verified against the current manifest workflow.
+- The Web training console reads sample manifests and fixed validation sets from SQLite. Extra sampling for detector and attribute training comes from their respective hard-example flags in the manifest. Candidate weights are evaluated on the held-out validation data. An older checkpoint can be resumed when its data source can be verified against the current manifest workflow.
 - Training logs are stored in separate, timestamped `.log` files under `scan3/studio_output/logs/`.
 
 ### Confirmation dialogs and display settings
@@ -105,8 +106,8 @@ EH视觉识别插件/
 │   ├── eh_state.db           # Local SQLite state, created by the Web service
 │   ├── work/                 # Local caches, staging files, and recycle bin
 │   └── static/              # Frontend pages and scripts
-├── 正样本/                  # Positive sample images and tags.json / tags.csv
-├── 负样本/                  # Negative sample images and tags.json / tags.csv
+├── 正样本/                  # Positive sample images with annotations stored in SQLite
+├── 负样本/                  # Negative sample images with annotations stored in SQLite
 └── scan3/
     ├── classify_to_train1.py
     └── studio_output/

@@ -482,7 +482,7 @@ def mine_pos_hard_negatives(pos_rows, val_rels, det_path, mask4=True, max_shift=
     return fp_cnt, shift_cnt
 
 
-def scores(model, files, mask4=False, meta_map=None):
+def scores(model, files, mask4=False, meta_map=None, *, amp_dtype=torch.float16):
     dev = next(model.parameters()).device
     model.eval()
     tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize(*NORM)])
@@ -504,14 +504,15 @@ def scores(model, files, mask4=False, meta_map=None):
                 else:
                     xs.append(rgb)
             x = torch.stack(xs).to(dev)
-            with torch.amp.autocast("cuda", enabled=torch.cuda.is_available()):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=dev.type == "cuda"):
                 out.extend(torch.sigmoid(model(x)).squeeze(1).float().cpu().tolist())
     return np.asarray(out, dtype=np.float32)
 
 
-def metrics_at(model, pos_files, neg_files, thr, mask4=False, pos_meta=None, neg_meta=None):
-    sp = scores(model, pos_files, mask4=mask4, meta_map=pos_meta)
-    sn = scores(model, neg_files, mask4=mask4, meta_map=neg_meta)
+def metrics_at(model, pos_files, neg_files, thr, mask4=False, pos_meta=None, neg_meta=None,
+               *, amp_dtype=torch.float16):
+    sp = scores(model, pos_files, mask4=mask4, meta_map=pos_meta, amp_dtype=amp_dtype)
+    sn = scores(model, neg_files, mask4=mask4, meta_map=neg_meta, amp_dtype=amp_dtype)
     pr = float((sp < thr).mean()) if len(sp) else 0.0
     nb = float((sn >= thr).mean()) if len(sn) else 0.0
     return {"thr": round(float(thr), 3), "pos_recall": round(pr, 4),

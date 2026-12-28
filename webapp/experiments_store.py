@@ -166,13 +166,42 @@ def _read_json_safe(path: Path) -> Optional[Any]:
         return None
 
 
-def compute_data_fingerprint(pos_manifest: Path, neg_manifest: Path) -> Dict[str, Any]:
-    """计算正负清单内容 SHA-256、样本数与框总数（严格只读）。"""
-    def _one(p: Path):
-        if not p.is_file():
-            return {"sha256": "", "count": 0, "boxes": 0}
-        sha = file_sha256(p)
-        raw = _read_json_safe(p)
+def _canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _matches_legacy_json_hash(expected: str, obj: Any) -> bool:
+    """用当前库内容重建旧导出格式，兼容已有实验的取指纹方式。"""
+    if not isinstance(obj, dict):
+        return False
+    raw = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
+    return expected in (
+        hashlib.sha256(raw).hexdigest(),
+        hashlib.sha256(raw.replace(b"\n", b"\r\n")).hexdigest(),
+    )
+
+
+def compute_data_fingerprint(pos_manifest: Path, neg_manifest: Path, db=None) -> Dict[str, Any]:
+    """计算正负清单内容 SHA-256、样本数与框总数（优先直读 SQLite，严格只读）。"""
+    def _one(p: Path, kind: str):
+        raw = None
+        sha = ""
+        if db is not None:
+            root = p.parent if p.suffix.lower() == ".json" else p
+            try:
+                loaded = db.load_samples(root, kind)
+                if isinstance(loaded, dict):
+                    raw = loaded
+                    ordered = {k: loaded[k] for k in sorted(loaded.keys(), key=str.lower)}
+                    sha = _canonical_sha256(ordered)
+            except Exception:
+                raw = None
+        if raw is None:
+            if not p.is_file():
+                return {"sha256": "", "count": 0, "boxes": 0}
+            sha = file_sha256(p)
+            raw = _read_json_safe(p)
         if not isinstance(raw, dict):
             return {"sha256": sha, "count": 0, "boxes": 0}
         boxes = 0
@@ -181,8 +210,8 @@ def compute_data_fingerprint(pos_manifest: Path, neg_manifest: Path) -> Dict[str
                 boxes += len(v["boxes"])
         return {"sha256": sha, "count": len(raw), "boxes": boxes}
 
-    pos = _one(Path(pos_manifest))
-    neg = _one(Path(neg_manifest))
+    pos = _one(Path(pos_manifest), "pos")
+    neg = _one(Path(neg_manifest), "neg")
     combined = hashlib.sha256(f"{pos['sha256']}|{neg['sha256']}".encode("utf-8")).hexdigest()[:16] if (pos["sha256"] or neg["sha256"]) else ""
     return {
         "fingerprint": combined or UNKNOWN,
@@ -195,17 +224,29 @@ def compute_data_fingerprint(pos_manifest: Path, neg_manifest: Path) -> Dict[str
     }
 
 
-def compute_split_fingerprint(split_file: Path) -> Dict[str, Any]:
+def compute_split_fingerprint(split_file: Path, db=None) -> Dict[str, Any]:
     p = Path(split_file)
-    if not p.is_file():
-        return {"version": UNKNOWN, "sha256": UNKNOWN, "pos_val": 0, "neg_val": 0}
-    raw = _read_json_safe(p) or {}
+    raw = None
+    sha = ""
+    if db is not None:
+        try:
+            loaded = db.load_val_split(p)
+            if isinstance(loaded, dict):
+                raw = loaded
+                sha = _canonical_sha256(loaded)
+        except Exception:
+            raw = None
+    if raw is None:
+        if not p.is_file():
+            return {"version": UNKNOWN, "sha256": UNKNOWN, "pos_val": 0, "neg_val": 0}
+        raw = _read_json_safe(p) or {}
+        sha = file_sha256(p)
     if not isinstance(raw, dict):
         raw = {}
     ver = raw.get("version")
     return {
         "version": f"v{ver}" if ver is not None else UNKNOWN,
-        "sha256": file_sha256(p) or UNKNOWN,
+        "sha256": sha or UNKNOWN,
         "pos_val": len(raw.get("pos_val") or []),
         "neg_val": len(raw.get("neg_val") or []),
     }
@@ -384,8 +425,9 @@ class ExperimentsStore:
             "size": base_path.stat().st_size if (base_path and base_path.is_file()) else 0,
             "sha256": file_sha256(base_path) if (base_path and base_path.is_file()) else UNKNOWN,
         }
-        data_fp = compute_data_fingerprint(pos_manifest, neg_manifest)
-        split_fp = compute_split_fingerprint(split_file)
+        data_db = None if self._owns_db else self.db
+        data_fp = compute_data_fingerprint(pos_manifest, neg_manifest, db=data_db)
+        split_fp = compute_split_fingerprint(split_file, db=data_db)
         code_ver = detect_code_version(root_dir)
         rec = {
             "exp_id": exp_id,
@@ -662,33 +704,43 @@ class ExperimentsStore:
             diffs.append({"field": "base_sha256", "label": "底座权重 SHA-256", "expected": exp_base_sha[:12], "actual": cur_base_sha[:12], "severity": "error"})
 
         # 验证集切分校验
-        cur_split = compute_split_fingerprint(split_file)
-        if exp["split_sha256"] != UNKNOWN and cur_split["sha256"] != UNKNOWN and exp["split_sha256"] != cur_split["sha256"]:
+        data_db = None if self._owns_db else self.db
+        cur_split = compute_split_fingerprint(split_file, db=data_db)
+        if (exp["split_sha256"] != UNKNOWN and cur_split["sha256"] != UNKNOWN
+                and exp["split_sha256"] != cur_split["sha256"]
+                and not (data_db is not None and _matches_legacy_json_hash(
+                    exp["split_sha256"], data_db.load_val_split(split_file)))):
             diffs.append({
                 "field": "split_sha256",
-                "label": "验证集切分（flagship_split.json）",
+                "label": "验证集切分（SQLite val_splits）",
                 "expected": f"{exp['split_version']} ({exp['split_sha256'][:12]})",
                 "actual": f"{cur_split['version']} ({cur_split['sha256'][:12]})",
                 "severity": "error",
             })
 
         # 正负样本清单指纹校验（不仅比数量，直接比内容 SHA-256）
-        cur_data = compute_data_fingerprint(pos_manifest, neg_manifest)
+        cur_data = compute_data_fingerprint(pos_manifest, neg_manifest, db=data_db)
         exp_dfp = exp["data_fingerprint"]
-        if exp_dfp["pos_sha256"] != UNKNOWN and cur_data["pos_sha256"] != UNKNOWN and exp_dfp["pos_sha256"] != cur_data["pos_sha256"]:
+        for kind, manifest, label in (
+            ("pos", pos_manifest, "正样本清单内容指纹"),
+            ("neg", neg_manifest, "负样本清单内容指纹"),
+        ):
+            expected = exp_dfp[f"{kind}_sha256"]
+            actual = cur_data[f"{kind}_sha256"]
+            if expected == UNKNOWN or actual == UNKNOWN or expected == actual:
+                continue
+            if data_db is not None:
+                manifest_path = Path(manifest)
+                root = manifest_path.parent if manifest_path.suffix.lower() == ".json" else manifest_path
+                samples = data_db.load_samples(root, kind)
+                ordered = dict(sorted(samples.items(), key=lambda item: item[0].lower()))
+                if _matches_legacy_json_hash(expected, ordered):
+                    continue
             diffs.append({
-                "field": "pos_manifest",
-                "label": "正样本清单内容指纹",
-                "expected": f"{exp_dfp['pos_sha256'][:12]} ({exp_dfp['pos_count']}条)",
-                "actual": f"{cur_data['pos_sha256'][:12]} ({cur_data['pos_count']}条)",
-                "severity": "error",
-            })
-        if exp_dfp["neg_sha256"] != UNKNOWN and cur_data["neg_sha256"] != UNKNOWN and exp_dfp["neg_sha256"] != cur_data["neg_sha256"]:
-            diffs.append({
-                "field": "neg_manifest",
-                "label": "负样本清单内容指纹",
-                "expected": f"{exp_dfp['neg_sha256'][:12]} ({exp_dfp['neg_count']}条)",
-                "actual": f"{cur_data['neg_sha256'][:12]} ({cur_data['neg_count']}条)",
+                "field": f"{kind}_manifest",
+                "label": label,
+                "expected": f"{expected[:12]} ({exp_dfp[f'{kind}_count']}条)",
+                "actual": f"{actual[:12]} ({cur_data[f'{kind}_count']}条)",
                 "severity": "error",
             })
 

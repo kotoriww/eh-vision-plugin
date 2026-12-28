@@ -370,6 +370,7 @@ def run_health_check_sync(
     progress_cb=None,
     read_pos_manifest=None,
     read_neg_manifest=None,
+    read_split=None,
     cache_file: Optional[Path] = None,
 ):
     """纯只读健康检查核心引擎（可直接被单元测试或后台线程调用）。"""
@@ -593,7 +594,23 @@ def run_health_check_sync(
         "content_mode": content_mode,
     }
     split_data = None
-    if split_file is not None and split_file.exists():
+    if callable(read_split):
+        try:
+            raw_sp = read_split()
+            if isinstance(raw_sp, dict):
+                split_data = raw_sp
+                val_stats["split_exists"] = True
+        except Exception as e:
+            issues.append({
+                "severity": "error",
+                "issue_type": "val_missing_entry",
+                "kind": "val",
+                "rel": "val_splits",
+                "path": "eh_state.db",
+                "message": f"验证集切分读取失败：{e}",
+                "detail": {},
+            })
+    if split_data is None and split_file is not None and split_file.exists():
         try:
             raw_sp = json.loads(split_file.read_text(encoding="utf-8"))
             if isinstance(raw_sp, dict):
@@ -876,6 +893,7 @@ def register_health(app, ctx):
                 progress_cb=_prog,
                 read_pos_manifest=ctx.get("read_pos_manifest"),
                 read_neg_manifest=ctx.get("read_neg_manifest"),
+                read_split=ctx.get("read_split"),
                 cache_file=cache_path,
             )
             with lock:

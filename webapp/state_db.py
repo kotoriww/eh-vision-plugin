@@ -291,6 +291,19 @@ class StateDB:
             except Exception:
                 pass
 
+    def checkpoint(self, mode: str = "PASSIVE") -> Tuple[int, int, int]:
+        """执行 SQLite WAL checkpoint，控制 -wal 日志文件体积。"""
+        safe_mode = mode.upper() if str(mode).upper() in {"PASSIVE", "FULL", "RESTART", "TRUNCATE"} else "PASSIVE"
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(f"PRAGMA wal_checkpoint({safe_mode});").fetchone()
+                if row is not None:
+                    return (int(row[0]), int(row[1]), int(row[2]))
+            except sqlite3.OperationalError:
+                pass
+        return (0, 0, 0)
+
     @contextmanager
     def transaction(self):
         with self._write_lock:
@@ -1248,13 +1261,13 @@ class StateDB:
     ) -> None:
         p = Path(split_file)
         skey = norm_path_key(p)
-        mtime_ns = 0
         if export_json:
             _atomic_write_text(p, json.dumps(split_data, ensure_ascii=False, indent=1))
-            try:
-                mtime_ns = int(p.stat().st_mtime_ns)
-            except OSError:
-                mtime_ns = 0
+        try:
+            # 记录仍在磁盘上的旧文件版本，避免 SQLite 保存后又导回旧考卷。
+            mtime_ns = int(p.stat().st_mtime_ns)
+        except OSError:
+            mtime_ns = 0
         with self.transaction() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO val_splits("

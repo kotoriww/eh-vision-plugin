@@ -12,12 +12,30 @@ import torch.nn as nn
 
 import flagship_gate_v11 as fg
 from model_cleanup import prune_models
+import pos_manifest as pm
 from pos_manifest import TRAIN_DATA_SOURCE, checkpoint_uses_sample_manifests
 
 
 def log(*a, **k):
     k.setdefault("flush", True)
     print(*a, **k)
+
+
+def log_nonfinite(message, **details):
+    log("GATE_NONFINITE", json.dumps(
+        {"message": message, **details}, ensure_ascii=False, allow_nan=False))
+
+
+def _default_det_path() -> str:
+    act = fg.MODELS / "active_models.json"
+    if act.is_file():
+        try:
+            name = str(json.loads(act.read_text(encoding="utf-8")).get("det") or "").strip()
+            if name:
+                return str(fg.MODELS / name)
+        except Exception:
+            pass
+    return str(fg.MODELS / "shoe_det_v7.pt")
 
 
 def main():
@@ -27,12 +45,13 @@ def main():
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--eval-json", required=True)
+    ap.add_argument("--db", default="", help="SQLite 状态库路径（默认 webapp/eh_state.db）")
     ap.add_argument("--cache", default="")
     ap.add_argument("--epochs", type=int, default=10)
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--workers", type=int, default=0)
-    ap.add_argument("--det", default=str(fg.MODELS / "shoe_det_v4.pt"),
+    ap.add_argument("--det", default=_default_det_path(),
                     help="挖负样本使用的检测器")
     # 旧的训练启动器仍可能传入已废弃的自检参数。
     ap.add_argument("--e2e-image", help=argparse.SUPPRESS)
@@ -59,13 +78,13 @@ def main():
     fg.POS = Path(args.pos).parent
     fg.GATE_DIR.mkdir(parents=True, exist_ok=True)
 
-    split = fg.load_json(fg.SPLIT_F)
+    split = pm.load_split_or_db(fg.SPLIT_F, db_path=args.db)
     val_rels = set(split.get("pos_val") or [])
     if not val_rels:
-        raise SystemExit("缺少 flagship_split.json")
-    pos_rows = fg.load_json(Path(args.pos))
+        raise SystemExit("缺少固定验证集切分（val_splits / flagship_split.json）")
+    pos_rows = pm.load_manifest_or_db(args.pos, "pos", db_path=args.db)
     neg_root = Path(args.neg).parent
-    neg_manifest = fg.load_json(Path(args.neg))
+    neg_manifest = pm.load_manifest_or_db(args.neg, "neg", db_path=args.db)
     neg_rows = [r for r in neg_manifest
                 if (neg_root / r).exists()
                 and (neg_root / r).suffix.lower() in fg.EXTS]
@@ -138,13 +157,18 @@ def main():
     base_model = fg.build_gate_resnet50(in_ch=(4 if base_is_mask4 else 3), weights=None)
     base_model.load_state_dict(ck["model"])
     base_model = base_model.to("cuda")
+    use_amp = torch.cuda.is_available()
+    use_bf16 = use_amp and torch.cuda.is_bf16_supported(including_emulation=False)
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     if base_is_mask4:
         old = fg.metrics_at(base_model, pos_va, neg_va, old_thr,
-                            mask4=True, pos_meta=pos_va_meta, neg_meta=neg_va_meta)
+                            mask4=True, pos_meta=pos_va_meta, neg_meta=neg_va_meta,
+                            amp_dtype=amp_dtype)
     else:
         pos_va_leg = sorted((root / "pos" / "val_legacy").glob("*.jpg")) or pos_va
         neg_va_leg = sorted((root / "neg" / "val_legacy").glob("*.jpg")) or neg_va
-        old = fg.metrics_at(base_model, pos_va_leg, neg_va_leg, old_thr, mask4=False)
+        old = fg.metrics_at(base_model, pos_va_leg, neg_va_leg, old_thr,
+                            mask4=False, amp_dtype=amp_dtype)
     old["model"] = base.name
     del base_model
     if torch.cuda.is_available():
@@ -185,8 +209,9 @@ def main():
     dl = fg.DataLoader(fg.GateSet(train_items, True, mask4=True, meta_map=train_meta),
                        batch_size=args.batch, sampler=sampler,
                        num_workers=args.workers, pin_memory=True, drop_last=True)
-    use_amp = torch.cuda.is_available()
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    amp_label = ("bf16" if amp_dtype == torch.bfloat16 else "fp16") if use_amp else False
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
+    log(f"GATE_AMP mode={amp_label}")
     best = best_state = None
     start_ep = 1
     total_epochs = args.epochs
@@ -235,11 +260,20 @@ def main():
     for ep in range(start_ep, total_epochs + 1):
         model.train()
         tot = n = 0
-        for x, y in dl:
+        for batch_i, (x, y) in enumerate(dl, 1):
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            with torch.amp.autocast("cuda", enabled=use_amp):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 y = y * 0.98 + 0.01
                 loss = crit(model(x), y)
+            if not torch.isfinite(loss).all().item():
+                message = f"门控第 {ep} 轮第 {batch_i} 批损失包含 NaN/Inf，训练已中止"
+                log_nonfinite(
+                    message, phase="train", epoch=ep, batch=batch_i,
+                    loss=f"{float(loss.detach()):.7g}", amp=amp_label,
+                    grad_scale=f"{scaler.get_scale():.7g}" if scaler.is_enabled() else None,
+                    lr=[f"{float(g['lr']):.7g}" for g in opt.param_groups],
+                )
+                raise FloatingPointError(message)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)
@@ -247,8 +281,8 @@ def main():
             tot += float(loss.detach()) * len(x)
             n += len(x)
         sched.step()
-        sp_e = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta)
-        sn_e = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta)
+        sp_e = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype)
+        sn_e = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype)
         pr50 = float((sp_e < 0.5).mean()) if len(sp_e) else 0.0
         nb50 = float((sn_e >= 0.5).mean()) if len(sn_e) else 0.0
         ba50 = (pr50 + nb50) / 2
@@ -324,8 +358,8 @@ def main():
             log(f"GATE_CKPT_SAVE_SKIP {e}")
     if best_state is not None:
         model.load_state_dict(best_state)
-    sp = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta)
-    sn = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta)
+    sp = fg.scores(model, pos_va, mask4=True, meta_map=pos_va_meta, amp_dtype=amp_dtype)
+    sn = fg.scores(model, neg_va, mask4=True, meta_map=neg_va_meta, amp_dtype=amp_dtype)
     cands = []
     for thr in np.arange(0.05, 0.96, 0.01):
         pr = float((sp < thr).mean()) if len(sp) else 0.0
@@ -336,8 +370,8 @@ def main():
         ok = [c for c in cands if c[1] >= args.thr_min_recall]
     best_c = max(ok or cands, key=lambda c: (c[3], c[1], c[2]))
     thr = best_c[0]
-    new = fg.metrics_at(model, pos_va, neg_va, thr,
-                        mask4=True, pos_meta=pos_va_meta, neg_meta=neg_va_meta)
+    new = fg.metrics_at(model, pos_va, neg_va, thr, mask4=True,
+                        pos_meta=pos_va_meta, neg_meta=neg_va_meta, amp_dtype=amp_dtype)
 
     old_flat = {"pos_recall": old["pos_recall"],
                 "neg_block": old["neg_block"],

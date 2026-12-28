@@ -1026,7 +1026,7 @@
     const from = S.kind === "pos" ? "正样本" : "负样本";
     const to = S.kind === "pos" ? "负样本" : "正样本";
     if (!(await window.ehConfirm(
-      "确定将 " + rels.length + " 个样本从「" + from + "」转为「" + to + "」？\n文件会移动到对应目录，并同步两侧 tags.json / tags.csv。",
+      "确定将 " + rels.length + " 个样本从「" + from + "」转为「" + to + "」？\n文件会移动到对应目录，并同步更新 SQLite 数据库。",
       { title: "转换样本类型", tone: "warn", okText: "确认转换" }
     ))) return;
     const reqKind = S.kind;

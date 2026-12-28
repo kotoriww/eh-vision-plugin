@@ -5,17 +5,128 @@
 这样正样本目录可以按作品集/压缩包自由整理。
 """
 import json
+import os
+import sqlite3
 from pathlib import Path
 
 import classify_to_train1 as ct
 
 POS_ROOT = ct.ROOT / "正样本"
 MANIFEST_F = POS_ROOT / "tags.json"
+DEFAULT_DB = ct.ROOT / "webapp" / "eh_state.db"
 H = ct.H_NAMES4
 T = ct.T_NAMES
 BASE = ["一字带", "全包", "半包"]
 TRAIN_DATA_SOURCE = "sample_manifests"
 DETECTOR_DATA_SOURCE_FILE = "data_source.txt"
+
+
+def _norm_db_path_key(path) -> str:
+    try:
+        return str(Path(path).resolve()).replace("\\", "/").lower()
+    except Exception:
+        return str(path).replace("\\", "/").lower()
+
+
+def resolve_db_path(db_path=None) -> Path:
+    raw = str(db_path or "").strip() or os.environ.get("EH_STATE_DB", "").strip()
+    return Path(raw) if raw else DEFAULT_DB
+
+
+def _open_ro_db(db_path=None):
+    p = resolve_db_path(db_path)
+    if not p.is_file():
+        return None
+    try:
+        uri = p.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:
+        return None
+
+
+def load_samples_from_db(root, kind: str, db_path=None):
+    """从 SQLite samples 表只读加载正/负样本清单；无数据库时返回 None。"""
+    conn = _open_ro_db(db_path)
+    if conn is None:
+        return None
+    try:
+        rkey = _norm_db_path_key(root)
+        rows = conn.execute(
+            "SELECT rel, payload_json FROM samples WHERE root_key = ? AND kind = ? ORDER BY norm_rel",
+            (rkey, str(kind)),
+        ).fetchall()
+        if not rows and conn.execute(
+            "SELECT 1 FROM migrations WHERE key IN (?, ?)",
+            (f"samples:{kind}:{rkey}", f"rev:samples:{rkey}:{kind}"),
+        ).fetchone() is None:
+            return None
+        out = {}
+        for row in rows:
+            try:
+                obj = json.loads(row["payload_json"])
+                if isinstance(obj, dict):
+                    out[str(row["rel"])] = obj
+            except Exception:
+                continue
+        return dict(sorted(out.items(), key=lambda item: item[0].lower()))
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+
+
+def load_split_from_db(split_file, db_path=None):
+    """从 SQLite val_splits 表只读加载固定验证集切分；无记录时返回 None。"""
+    conn = _open_ro_db(db_path)
+    if conn is None:
+        return None
+    try:
+        skey = _norm_db_path_key(split_file)
+        row = conn.execute(
+            "SELECT payload_json FROM val_splits WHERE split_key = ?",
+            (skey,),
+        ).fetchone()
+        if row is None:
+            return None
+        obj = json.loads(row["payload_json"])
+        return obj if isinstance(obj, dict) else None
+    except (sqlite3.OperationalError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
+def load_manifest_or_db(manifest_or_root, kind: str, db_path=None) -> dict:
+    """优先从 SQLite 读取样本清单；仅在无数据库文件时回退读取 JSON。"""
+    p = Path(manifest_or_root)
+    root = p.parent if p.suffix.lower() == ".json" else p
+    db_data = load_samples_from_db(root, kind, db_path=db_path)
+    if db_data is not None:
+        return db_data
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def load_split_or_db(split_file, db_path=None) -> dict:
+    """优先从 SQLite 读取固定验证集；仅在库中无记录时回退读取 flagship_split.json。"""
+    db_data = load_split_from_db(split_file, db_path=db_path)
+    if isinstance(db_data, dict):
+        return db_data
+    p = Path(split_file)
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+    return {}
 
 
 def checkpoint_uses_sample_manifests(checkpoint: Path, dataset: Path | None = None) -> bool:
