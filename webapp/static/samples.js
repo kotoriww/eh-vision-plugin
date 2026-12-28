@@ -1124,19 +1124,36 @@
   }
 
   let currentPage = "tag";
+  let navigationPending = false;
 
-  function showPage(name, pushUrl = true, skipLoad = false, force = false) {
-    const page = (name === "samples" || name === "logs") ? name : "tag";
+  function pageFromUrl() {
+    const path = location.pathname;
+    return path.startsWith("/samples") ? "samples" : path.startsWith("/logs") ? "logs" : "tag";
+  }
+
+  function pageUrl(page) {
+    return page === "tag" ? "/" : `/${page}`;
+  }
+
+  async function showPage(name, pushUrl = true, skipLoad = false, force = false) {
+    if (navigationPending) return false;
+    let page = (name === "samples" || name === "logs") ? name : "tag";
     if (!force && page !== currentPage && typeof window.ehConfirmLeave === "function") {
-      if (!window.ehConfirmLeave("当前存在未保存的画框修改或运行中的任务，确定切换页面？")) {
-        if (!pushUrl) {
-          const stayUrl = currentPage === "samples" ? "/samples" : (currentPage === "logs" ? "/logs" : "/");
-          if (location.pathname !== stayUrl) {
-            history.pushState(null, "", stayUrl);
-          }
+      navigationPending = true;
+      try {
+        if (!await window.ehConfirmLeave()) {
+          const stayUrl = pageUrl(currentPage);
+          if (location.pathname !== stayUrl) history.pushState(null, "", stayUrl);
+          return false;
         }
-        return false;
+      } finally {
+        navigationPending = false;
       }
+      if (!pushUrl) page = pageFromUrl();
+    }
+    const editor = byId("boxModal");
+    if (page !== currentPage && editor && !editor.hidden && typeof closeBoxEditor === "function") {
+      closeBoxEditor({ discard: true });
     }
     currentPage = page;
     const tagPage = byId("tagPage");
@@ -1158,7 +1175,7 @@
     if (navSamples) navSamples.classList.toggle("active", page === "samples");
     if (navLogs) navLogs.classList.toggle("active", page === "logs");
     if (pushUrl) {
-      const targetUrl = page === "samples" ? "/samples" : (page === "logs" ? "/logs" : "/");
+      const targetUrl = pageUrl(page);
       if (location.pathname !== targetUrl) {
         history.pushState(null, "", targetUrl);
       }
@@ -1223,10 +1240,7 @@
     if (navTag) navTag.addEventListener("click", () => showPage("tag"));
     if (navSamples) navSamples.addEventListener("click", () => showPage("samples"));
     if (navLogs) navLogs.addEventListener("click", () => showPage("logs"));
-    window.addEventListener("popstate", () => {
-      const p = location.pathname;
-      showPage(p.startsWith("/samples") ? "samples" : (p.startsWith("/logs") ? "logs" : "tag"), false);
-    });
+    window.addEventListener("popstate", () => showPage(pageFromUrl(), false));
 
     const flatBtn = byId("samplesFlatBtn");
     if (flatBtn) {
@@ -1438,7 +1452,8 @@
       load();
     };
 
-    window.ehLocateSample = function ehLocateSample(kind, rel) {
+    window.ehLocateSample = async function ehLocateSample(kind, rel) {
+      if (!await showPage("samples", true, true)) return;
       const k = kind === "neg" ? "neg" : "pos";
       S.kind = k;
       S.sel.clear();
@@ -1450,7 +1465,6 @@
       const sInput = byId("samplesSearch");
       if (sInput) sInput.value = String(rel || "").trim();
       S.page = 1;
-      if (!showPage("samples", true, true)) return;
       syncKindUI();
       search();
     };

@@ -365,25 +365,24 @@
     m.hidden = false;
   }
 
-  // ---------------- 5. 离开确认（未保存画框修改或活跃任务） ----------------
-  function hasBlockingWork() {
-    const dirtyBox = typeof window.ehHasUnsavedBoxEdits === "function" && window.ehHasUnsavedBoxEdits();
-    return Boolean(dirtyBox || U.activeCount > 0);
+  // ---------------- 5. 离开确认 ----------------
+  function hasUnsavedEdits() {
+    return typeof window.ehHasUnsavedBoxEdits === "function" && window.ehHasUnsavedBoxEdits();
   }
 
-  function confirmLeave(customMsg) {
-    if (!hasBlockingWork()) return true;
-    return window.confirm(customMsg || "当前存在未保存的画框修改或运行中的任务，确定离开当前页面？");
+  function confirmLeave() {
+    if (!hasUnsavedEdits()) return true;
+    return window.ehConfirm("当前画框或标签修改尚未保存。切换页面会放弃这些修改。", {
+      title: "未保存的修改", tone: "warn", okText: "放弃并切换", cancelText: "继续编辑",
+    });
   }
 
-  window.ehHasBlockingWork = hasBlockingWork;
   window.ehConfirmLeave = confirmLeave;
 
   window.addEventListener("beforeunload", (ev) => {
-    if (!hasBlockingWork()) return;
+    if (!hasUnsavedEdits()) return;
     ev.preventDefault();
-    ev.returnValue = "当前存在未保存的画框修改或运行中的任务，确定离开？";
-    return ev.returnValue;
+    ev.returnValue = true;
   });
 
   // 全局 ? 快捷键（输入框内不触发）

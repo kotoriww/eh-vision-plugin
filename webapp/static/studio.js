@@ -90,6 +90,7 @@ const boxEd = {
   baseW: 0, baseH: 0,
   cropMode: false, cropBoxes: [], cropSel: -1, cropTemp: null, cropStart: null,
   undo: [], redo: [], undoPending: null,
+  tagBaseline: null,
   carry: true,
   cardLoadSeq: 0,
   sample: null, sampleIndex: -1, sampleLoadSeq: 0,
@@ -478,6 +479,7 @@ function syncBoxTags(st, carry) {
   boxSetC(use.c || "");
   boxSetFish(use.f === undefined ? -1 : use.f);
   $("boxRefined").checked = !!st.boxRefined;
+  boxEd.tagBaseline = boxManualTags();
   const wood = $("boxH").value === "木履";
   const moved = !!st.moved;
   const locked = moved || !!st.splitIgnored;
@@ -1041,13 +1043,13 @@ function commitBoxEditor() {
   if (typeof scheduleDraft === "function") scheduleDraft(st);
 }
 
-async function closeBoxEditor() {
+async function closeBoxEditor({ discard = false } = {}) {
   if (boxEd.sample) {
-    if (boxEd.sampleSaving) return;
+    if (!discard && boxEd.sampleSaving) return;
     const s = boxEd.sample;
     const it = sampleItem();
     const editSeq = boxEd.sampleEditSeq;
-    if (sampleDirty()) {
+    if (!discard && sampleDirty()) {
       const wantSave = await window.ehConfirm("有未保存的画框/标签修改，是否保存后关闭？", {
         title: "未保存的修改", tone: "warn", okText: "保存并关闭", cancelText: "不保存关闭",
       });
@@ -1061,7 +1063,7 @@ async function closeBoxEditor() {
     closeSampleModal();
     return;
   }
-  commitBoxEditor();
+  if (!discard) commitBoxEditor();
   $("boxModal").hidden = true;
   boxEd.cardLoadSeq += 1;
   boxEd.id = null; boxEd.img = null; boxEd.boxes = []; boxEd.orig = [];
@@ -2381,7 +2383,7 @@ function trainConfirmText(target, mode, epochs, closeMosaicPct) {
       const detRef = models.det ? `models/${models.det}` : "当前线上检测器";
       return `全量重新训练门控 ${out}\n\n底座：${arch}ImageNet ResNet-50 从头 ${ep} 轮（--from-imagenet）`
         + `\n参数：lr=1e-4 · batch=64 · workers=2 · 挖负样本检测器=${detRef}`
-        + `\n门禁：对比线上 ${online}（BA ≥ 线上 · 召回 ≥ 99% · 端到端通过）`
+        + `\n门禁：留出集 BA 较线上 ${online} 最多下降 0.5 个百分点，正样本召回 ≥ 99%`
         + `\n输出：${out}${tail}`;
     }
     return `全量重新训练属性 ${out}\n\n底座：${arch}ImageNet 从头 ${ep} 轮（--from-imagenet）`
@@ -2391,16 +2393,15 @@ function trainConfirmText(target, mode, epochs, closeMosaicPct) {
   }
   if (target === "gate") {
     return `增量微调门控 ${out}\n\n底座：${arch}起点：${base}（${ep} 轮）`
-      + `\n数据：hard_cases/ 修正框 + 最新负样本\n输出：${out}（workers=2）${tail}`;
+      + `\n数据：样本管理的正负样本清单及固定验证集\n输出：${out}（workers=2）${tail}`;
   }
   if (target === "attr") {
     return `增量微调属性 ${out}\n\n底座：${arch}起点：${base}（${ep} 轮）`
-      + `\n数据：hard_cases/labels.json 自动合并（hard_example 2.5×）`
+      + `\n数据：样本管理的属性标签，按类别频次和属性难例标记采样`
       + `\n训练：--soft-h 有序软标签\n输出：${out}（workers=2）${tail}`;
   }
   return `增量微调检测器 ${out}\n\n底座：${arch}起点：${base}（${ep} 轮 · close-mosaic=${cm}，${pct}% 自动计算）`
-    + `\n数据：仅 det_hard_example=true 与 hard_cases/ 新增错题做 2×`
-    + `\n（历史 box_refined 正常样本不参与重采样）`
+    + `\n数据：样本管理的正负样本，仅标记为检测难例的训练样本做额外采样`
     + `\n调度：cache=False · workers=2\n输出：${out}（workers=2）${tail}`;
 }
 
@@ -2621,11 +2622,14 @@ async function doResumeTrain(target, mode = "finetune") {
 window.ehHasUnsavedBoxEdits = function () {
   const m = $("boxModal");
   if (!m || m.hidden) return false;
-  try {
-    return !boxesEqual(boxEd.boxes, boxEd.orig) || !boxesEqual(boxEd.negBoxes || [], boxEd.origNeg || []);
-  } catch (_) {
-    return false;
-  }
+  if (boxEd.sample) return sampleDirty();
+  const st = state.cards.get(boxEd.id);
+  if (!st || st.moved || st.splitIgnored) return false;
+  return !boxesEqual(boxEd.boxes, st.boxes)
+    || !boxesEqual(boxEd.negBoxes, st.negBoxes)
+    || boxEd.cropBoxes.length > 0
+    || $("boxRefined").checked !== !!st.boxRefined
+    || (!!boxEd.tagBaseline && !boxTagsSame(boxManualTags(), boxEd.tagBaseline));
 };
 
 async function doStopTrain() {

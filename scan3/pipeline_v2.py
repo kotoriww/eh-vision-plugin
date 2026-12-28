@@ -846,7 +846,7 @@ class PipelineV2:
         for i, (raw, boxes) in enumerate(boxes_per):
             if results[i] is not None:
                 continue
-            # 最终输出只保留通过门控的检测框；被门控拒绝的水龙头/背景框不再返回
+            # 最终输出只保留通过门控的检测框。
             kept = [d for d in dets_per[i] if d.get("tags_box")]
             # 4 分类模型：任一单鞋判为低跟且 p(低跟)>0.60，整图跳过
             if any(d.get("low_heel") for d in kept):

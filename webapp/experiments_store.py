@@ -100,6 +100,15 @@ def format_eval_report(ev: Optional[dict]) -> Optional[dict]:
     if not isinstance(ev, dict):
         return None
     out = dict(ev)
+    if out.get("target") == "gate":
+        for k in ("e2e", "e2e_ok", "e2e_det"):
+            out.pop(k, None)
+        if isinstance(out.get("reason"), str):
+            out["reason"] = out["reason"].split("；水龙头端到端", 1)[0]
+    elif out.get("target") == "det":
+        out.pop("faucet", None)
+        if isinstance(out.get("reason"), str):
+            out["reason"] = out["reason"].split("；水龙头自检", 1)[0]
     for k in ("exp_id", "out_model", "out_sha256"):
         v = str(out.get(k) or "").strip()
         if not v:

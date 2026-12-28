@@ -1,12 +1,5 @@
 # -*- coding: utf-8 -*-
-"""属性 v12 增量微调：从 attr_cnn_v11.pt 出发，soft-h + hard_cases 2.5×。
-
-- 数据：flagship_attr_v10.build_data（自动合并 hard_cases/labels.json，
-  已有图片只提升 hard_example，不重复建档）
-- 训练：全部参数小学习率（默认 2e-5）微调 15 轮，启用 --soft-h 有序软标签
-- 安全：强制 workers=0，避免多进程把内存打爆
-- 输出：attr_cnn_v12.pt + 面板 eval JSON（old/new + validated）
-"""
+"""使用 Web 正样本清单微调或重训属性模型，按留出集准确率验收。"""
 import argparse
 import gc
 import json
@@ -19,6 +12,7 @@ import torch.nn as nn
 import classify_to_train1 as ct
 import flagship_attr_v10 as fa
 from model_cleanup import prune_models
+from pos_manifest import TRAIN_DATA_SOURCE, checkpoint_uses_sample_manifests
 
 HEADS = ("h", "t", "b", "fish", "g")
 
@@ -26,22 +20,6 @@ HEADS = ("h", "t", "b", "fish", "g")
 def log(*a, **k):
     k.setdefault("flush", True)
     print(*a, **k)
-
-
-def load_rel_list(path):
-    """读取新增样本清单：JSON 数组或逐行相对路径。"""
-    if not path:
-        return set()
-    p = Path(path)
-    if not p.exists():
-        raise SystemExit(f"新增样本清单不存在: {p}")
-    txt = p.read_text(encoding="utf-8")
-    try:
-        data = json.loads(txt)
-        items = data if isinstance(data, list) else (data.get("items") or [])
-    except Exception:
-        items = [x.strip() for x in txt.splitlines() if x.strip()]
-    return {str(x).replace("\\", "/") for x in items}
 
 
 def flat_metrics(m):
@@ -60,6 +38,14 @@ def train(args):
     np.random.seed(fa.SEED)
     torch.manual_seed(fa.SEED)
 
+    mode_tag = "retrain" if args.from_imagenet else "finetune"
+    ckpt_path = Path(args.ckpt) if args.ckpt else (
+        Path(args.eval_json).with_name(f"attr_last_ckpt_{mode_tag}.pt")
+    )
+    ckpt_meta_path = ckpt_path.with_suffix(".json")
+    if args.resume and not checkpoint_uses_sample_manifests(ckpt_path):
+        raise SystemExit("断点缺失或无法确认只使用样本清单，请重新开始属性训练")
+
     base = Path(args.base)
     if not base.exists():
         raise SystemExit(f"缺少起点权重 {base}")
@@ -73,21 +59,9 @@ def train(args):
     train_items, val_items = meta["train"], meta["val"]
     if not train_items or not val_items:
         raise SystemExit("属性训练/验证集为空")
-    if args.full_mode:
-        new_set = set()
-    else:
-        new_set = load_rel_list(args.new_pos_list)
-    new_hit = sum(1 for it in train_items
-                  if str(it.get("rel") or "").replace("\\", "/") in new_set)
     log(f"ATTR_FINETUNE_DATA train={len(train_items)} val={len(val_items)} "
-        f"hard_total={meta.get('hard_total')} "
-        f"hard_cases={meta.get('hard_cases')} "
-        f"skipped={meta.get('skipped')} "
-        f"new_pos={len(new_set)} new_hit={new_hit} "
-        f"new_w={args.new_pos_weight} hard_w={args.hard_weight} "
-        f"full_mode={args.full_mode}")
-    if not args.full_mode and new_set and not new_hit:
-        raise SystemExit("新增正样本清单没有命中任何训练条目")
+        f"hard_total={meta.get('hard_total')} skipped={meta.get('skipped')} "
+        f"hard_w={args.hard_weight} full_mode={args.full_mode}")
 
     compare_path = Path(args.compare_to) if args.compare_to else base
     if not compare_path.exists():
@@ -119,9 +93,7 @@ def train(args):
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    sampler = fa.make_sampler(train_items, hard_weight=args.hard_weight,
-                              new_set=new_set,
-                              new_weight=args.new_pos_weight)
+    sampler = fa.make_sampler(train_items, hard_weight=args.hard_weight)
     dl = torch.utils.data.DataLoader(
         fa.AttrSet(train_items, True), batch_size=args.batch, sampler=sampler,
         num_workers=args.workers, pin_memory=True, drop_last=True)
@@ -141,11 +113,6 @@ def train(args):
             opt, T_max=max(1, args.epochs), eta_min=eta_min)
     log(f"ATTR_SCHED lr={args.lr} warmup={warm_ep} epochs={args.epochs} "
         f"eta_min={eta_min} from_imagenet={args.from_imagenet}")
-    mode_tag = "retrain" if args.from_imagenet else "finetune"
-    ckpt_path = Path(args.ckpt) if args.ckpt else (
-        Path(args.eval_json).with_name(f"attr_last_ckpt_{mode_tag}.pt")
-    )
-    ckpt_meta_path = ckpt_path.with_suffix(".json")
     use_amp = torch.cuda.is_available()
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     best = best_state = None
@@ -159,6 +126,8 @@ def train(args):
         if not ckpt_path.exists():
             raise SystemExit(f"断点续训失败：缺少 {ckpt_path}")
         rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if rck.get("data_source") != TRAIN_DATA_SOURCE:
+            raise SystemExit("断点数据来源不匹配，请重新开始属性训练")
         ck_mode = rck.get("mode")
         ck_base = rck.get("base")
         ck_counts = rck.get("data_counts")
@@ -289,11 +258,13 @@ def train(args):
                 "base": base.name,
                 "out": Path(args.out).name,
                 "data_counts": cur_data_counts,
+                "data_source": TRAIN_DATA_SOURCE,
                 "updated_at": time.time(),
             }, tmp_ck)
             tmp_ck.replace(ckpt_path)
             ckpt_meta_path.write_text(json.dumps({
                 "epoch": ep, "total": total_epochs,
+                "data_source": TRAIN_DATA_SOURCE,
                 "mode": mode_tag, "base": base.name,
                 "out": Path(args.out).name, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
@@ -367,9 +338,6 @@ def train(args):
               "reason": "；".join(reasons),
               "data": {"train": len(train_items), "val": len(val_items),
                        "hard_total": meta.get("hard_total"),
-                       "hard_cases": meta.get("hard_cases"),
-                       "new_pos": len(new_set), "new_hit": new_hit,
-                       "new_pos_weight": args.new_pos_weight,
                        "hard_weight": args.hard_weight},
               "elapsed_min": elapsed}
     ep = Path(args.eval_json)
@@ -399,19 +367,15 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--accum", type=int, default=2)
     ap.add_argument("--workers", type=int, default=0)
-    ap.add_argument("--new-pos-list", default="",
-                    help="新增正样本清单（JSON 数组或逐行相对路径）")
-    ap.add_argument("--new-pos-weight", type=float, default=3.0,
-                    help="新增正样本采样权重")
     ap.add_argument("--hard-weight", type=float, default=1.5,
-                    help="老 hard_example 采样权重")
+                    help="清单中属性难例的采样权重")
     ap.add_argument("--soft-h", action="store_true",
                     help="启用跟高有序软标签（默认开启）")
     ap.add_argument("--no-soft-h", action="store_false", dest="soft_h")
     ap.add_argument("--acc-tol", type=float, default=0.005,
                     help="整体标签准确率允许的下降幅度（0 表示不允许下降）")
     ap.add_argument("--full-mode", action="store_true",
-                    help="全量精调：不要求新增清单，普通样本 1×、hard_example 按 hard_weight")
+                    help="标识全量训练模式")
     ap.add_argument("--from-imagenet", action="store_true",
                     help="从官方 ImageNet ConvNeXt-Base 底座从头训练（不加载 base 权重）")
     ap.add_argument("--warmup", type=int, default=-1,
@@ -432,25 +396,6 @@ def main():
     args = ap.parse_args()
     args.workers = max(0, int(args.workers))
     # 桥接在途 v14 编排器：其内存中仍是旧阶段3参数（18轮增量微调），
-    # 用一次性策略文件把本轮覆盖为 ImageNet 底座 45 轮从头训练。
-    pol_f = (Path(__file__).resolve().parent / "studio_cache" / "flagship"
-             / "attr_v14_scratch_policy.json")
-    if pol_f.exists() and Path(args.out).name == "attr_cnn_v14.pt":
-        try:
-            pol = json.loads(pol_f.read_text(encoding="utf-8"))
-        except Exception:
-            pol = {}
-        args.from_imagenet = True
-        args.full_mode = True
-        args.epochs = int(pol.get("epochs", 45))
-        args.lr = float(pol.get("lr", 1e-4))
-        args.warmup = int(pol.get("warmup", 3))
-        args.min_lr = float(pol.get("min_lr", 1e-6))
-        args.hard_weight = float(pol.get("hard_weight", 2.0))
-        args.head_tol = float(pol.get("head_tol", 0.0))
-        log(f"ATTR_POLICY_OVERRIDE file={pol_f} epochs={args.epochs} "
-            f"lr={args.lr} warmup={args.warmup} min_lr={args.min_lr} "
-            f"hard_w={args.hard_weight} head_tol={args.head_tol}")
     if not args.soft_h:
         log("WARN 属性增量默认启用 soft-h；本次显式关闭")
     # 面板传入的是根清单路径；让数据构建与清单保持一致

@@ -123,15 +123,14 @@
   }
 
   async function doRollback(releaseId) {
-    let ok = true;
-    if (typeof window.ehConfirm === "function") {
-      ok = await window.ehConfirm({
-        title: "确认回滚线上模型",
-        message: `确定执行发布记录 ${releaseId} 的回滚操作？将校验目标权重兼容性并重新加载推理管线。`,
-        tone: "warn",
-        confirmText: "确认回滚",
-      });
-    }
+    const release = E.releases.find((item) => item.release_id === releaseId);
+    if (!release || !release.prev_exists || !release.prev_model || release.prev_model === "未知") return;
+    const target = TARGET_NAMES[release.target] || release.target;
+    const current = E.active[release.target] || "未知";
+    const ok = await window.ehConfirm(
+      `确定回滚${target}权重？\n当前线上：${current}\n回滚目标：${release.prev_model}\n确认后将校验目标权重并重新加载推理管线。`,
+      { title: `回滚${target}模型`, tone: "warn", okText: "确认回滚" },
+    );
     if (!ok) return;
     try {
       const r = await fetch("/api/studio/rollback", {

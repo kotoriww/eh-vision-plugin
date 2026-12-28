@@ -14,6 +14,23 @@ MANIFEST_F = POS_ROOT / "tags.json"
 H = ct.H_NAMES4
 T = ct.T_NAMES
 BASE = ["一字带", "全包", "半包"]
+TRAIN_DATA_SOURCE = "sample_manifests"
+DETECTOR_DATA_SOURCE_FILE = "data_source.txt"
+
+
+def checkpoint_uses_sample_manifests(checkpoint: Path, dataset: Path | None = None) -> bool:
+    """校验断点可确认来自当前样本清单训练流程。"""
+    try:
+        if dataset is not None:
+            marker = dataset / DETECTOR_DATA_SOURCE_FILE
+            return (marker.read_text(encoding="utf-8").strip() == TRAIN_DATA_SOURCE
+                    and marker.stat().st_mtime_ns <= checkpoint.stat().st_mtime_ns)
+        if not checkpoint.is_file():
+            return False
+        meta = json.loads(checkpoint.with_suffix(".json").read_text(encoding="utf-8"))
+        return isinstance(meta, dict) and meta.get("data_source") == TRAIN_DATA_SOURCE
+    except (OSError, ValueError):
+        return False
 
 
 def parse_folder(name: str):

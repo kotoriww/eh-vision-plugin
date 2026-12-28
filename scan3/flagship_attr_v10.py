@@ -45,7 +45,6 @@ POSE_DIM = 9
 NORM = ([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 SEED = 31
 H_LABELS = list(ct.H_NAMES4)
-HARD_F = WORK / "hard_cases" / "labels.json"
 
 
 def log(*a, **k):
@@ -170,8 +169,8 @@ def build_data(rebuild=False, smoke=False):
     val_rels = set(split.get("pos_val") or [])
     if not val_rels:
         raise SystemExit("缺少 flagship_split.json")
-    stamp_parts = []
-    for _fp in (POS / "tags.json", HARD_F, SPLIT_F):
+    stamp_parts = [pm.TRAIN_DATA_SOURCE]
+    for _fp in (POS / "tags.json", SPLIT_F):
         try:
             _st = _fp.stat()
             stamp_parts.append(f"{_st.st_mtime_ns}:{_st.st_size}")
@@ -195,39 +194,6 @@ def build_data(rebuild=False, smoke=False):
     rels = list(pos.keys())
     if smoke:
         rels = rels[:16]
-    # 错题微调库：按原图路径去重；已入库的只提升 hard_example，不重复建档
-    hard_items = []
-    try:
-        hard_items = (load_json(HARD_F) or {}).get("items") or []
-    except Exception:
-        hard_items = []
-    pos_paths = {}
-    for rel in pos:
-        try:
-            pos_paths[str((POS / rel).resolve()).lower()] = rel
-        except Exception:
-            pass
-    force_hard = set()
-    pending_hard = []
-    for hc in hard_items:
-        cand = None
-        for s in (hc.get("image"), hc.get("source")):
-            if not s:
-                continue
-            p = Path(str(s))
-            if not p.is_absolute():
-                p = HARD_F.parent / p
-            if p.exists():
-                cand = p
-                break
-        if cand is None:
-            continue
-        match = pos_paths.get(str(cand.resolve()).lower())
-        if match:
-            force_hard.add(match)
-        else:
-            pending_hard.append((hc, cand))
-    log(f"ATTR_HARD_CASES pending={len(pending_hard)} force_hard={len(force_hard)}")
     for ri, rel in enumerate(rels):
         e = pos.get(rel)
         if not isinstance(e, dict):
@@ -283,65 +249,9 @@ def build_data(rebuild=False, smoke=False):
                           "pathB": str(ATTR_DIR / "images" / "b" / f"{stem}.jpg"),
                           "rel": rel, "box_index": bi, "h": h, "t": t, "b": b,
                           "fish": fish, "g": g, "pose": feats,
-                          "hard_example": bool(e.get("hard_example")) or (rel in force_hard)})
+                          "hard_example": bool(e.get("hard_example"))})
         if (ri + 1) % 100 == 0:
             log(f"ATTR_BUILD {ri + 1}/{len(rels)} items={len(items)}")
-    hard_added = 0
-    for hc, src in pending_hard:
-        ad = hc.get("corrected") or {}
-        g = 1 if int(ad.get("g", 0) or 0) == 1 else 0
-        if g == 1:
-            h = t = b = fish = -1
-        else:
-            h = squash(ad.get("h"), 4)
-            t = squash(ad.get("t"), 2)
-            b = squash(ad.get("b"), 3)
-            fish = int(ad.get("fish", -1))
-            fish = fish if fish in (-1, 0, 1) else -1
-        boxes = hc.get("boxes") or []
-        if not boxes:
-            skipped["hard_no_box"] += 1
-            continue
-        try:
-            im = load_rgb(src)
-        except Exception:
-            skipped["hard_bad_image"] += 1
-            continue
-        try:
-            pres = pose_model.predict(str(src), imgsz=1280, conf=0.25,
-                                      verbose=False)[0]
-            persons = extract_persons(pres)
-        except Exception:
-            persons = []
-        rel = f"hard_cases/{hc.get('id') or src.stem}"
-        got = 0
-        for bi, box in enumerate(boxes):
-            try:
-                a = crop_det(im, box)
-                bb = context_crop(im, box)
-            except Exception:
-                skipped["hard_bad_box"] += 1
-                continue
-            if a.width < 12 or a.height < 12 or bb.width < 12 or bb.height < 12:
-                skipped["hard_tiny"] += 1
-                continue
-            stem = f"x{len(items):06d}"
-            a.thumbnail((512, 512), Image.Resampling.LANCZOS)
-            bb.thumbnail((384, 384), Image.Resampling.LANCZOS)
-            a.save(ATTR_DIR / "images" / "a" / f"{stem}.jpg", quality=92)
-            bb.save(ATTR_DIR / "images" / "b" / f"{stem}.jpg", quality=92)
-            feats = pose_features(box, im.width, im.height, persons)
-            items.append({"pathA": str(ATTR_DIR / "images" / "a" / f"{stem}.jpg"),
-                          "pathB": str(ATTR_DIR / "images" / "b" / f"{stem}.jpg"),
-                          "rel": rel, "box_index": bi, "h": h, "t": t, "b": b,
-                          "fish": fish, "g": g, "pose": feats,
-                          "hard_example": True})
-            got += 1
-        if got:
-            hard_added += 1
-            log(f"ATTR_HARD_ADD {rel} boxes={got}")
-    if hard_added or force_hard:
-        log(f"ATTR_HARD_DONE added_images={hard_added} force_hard={len(force_hard)}")
     if not items:
         raise SystemExit("没有可用属性样本")
     train = [x for x in items if x["rel"] not in val_rels]
@@ -353,7 +263,6 @@ def build_data(rebuild=False, smoke=False):
             "counts": {k: dict(Counter(x[k] for x in items))
                        for k in ("h", "t", "b", "fish", "g")},
             "hard_total": sum(1 for x in items if x["hard_example"]),
-            "hard_cases": hard_added, "hard_forced": len(force_hard),
             "built_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     meta_f.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     log(f"ATTR_DATA total={len(items)} train={len(train)} val={len(val)} "
@@ -422,8 +331,7 @@ class AttrSet(Dataset):
         return xa, xb, torch.tensor(it["pose"], dtype=torch.float32), y
 
 
-def make_sampler(items, hard_weight=2.5, new_set=None, new_weight=3.0):
-    new_set = new_set or set()
+def make_sampler(items, hard_weight=2.5):
     n = len(items)
     counts = {k: Counter(x[k] for x in items if x[k] >= 0) for k in
               ("h", "t", "b", "fish", "g")}
@@ -436,13 +344,8 @@ def make_sampler(items, hard_weight=2.5, new_set=None, new_weight=3.0):
                     if it[k] >= 0]
         rarity = max((1.0 / math.sqrt(max(v, 1) / n)) for v in vals) if vals else 1.0
         w = min(6.0, max(0.5, rarity))
-        # 新增样本优先按新增权重；其余老 hard_example 用老权重
-        if it.get("rel") in new_set:
-            w *= new_weight
-        elif it["hard_example"]:
+        if it["hard_example"]:
             w *= hard_weight
-        if it["h"] == 0:
-            w *= 1.5
         weights.append(w)
     return WeightedRandomSampler(weights, num_samples=n, replacement=True)
 

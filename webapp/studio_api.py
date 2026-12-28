@@ -92,9 +92,6 @@ SPLIT_FILE = ct.WORK / "studio_cache" / "flagship" / "flagship_split.json"
 SPLIT_UPDATE_THRESHOLD = 500
 SPLIT_LOCK = threading.Lock()
 MANIFEST_LOCK = threading.Lock()
-E2E_IMG = (POS_ROOT / "首版模型精修图"
-           / "首版模型精修图_[Leghacker] 美腿骇客 新图No.011_0015.jpg")
-
 TARGETS = {
     "gate": {"script": "flagship_finetune_gate.py", "epochs": 10,
              "name": "门控", "arch": "ResNet-50",
@@ -245,7 +242,7 @@ def _cfg_label(cfg):
 
 
 def _train_cfg(ctx, target, mode="finetune", epochs=None, close_mosaic_pct=None, lr=None):
-    """构造训练配置：finetune 为增量微调，retrain 与控制台 run_full_v15 参数一致且门禁以线上权重为基准。"""
+    """构造 Web 训练配置，使用当前线上权重作留出集对比基准。"""
     cfg = dict(TARGETS[target])
     cfg["mode"] = mode
     cfg["workers"] = 2
@@ -288,9 +285,7 @@ def _train_cfg(ctx, target, mode="finetune", epochs=None, close_mosaic_pct=None,
             ]
             if det_online:
                 det_path = str(ctx["models"] / det_online)
-                extra += ["--det", det_path, "--e2e-det", det_path]
-            if E2E_IMG.exists():
-                extra += ["--e2e-image", str(E2E_IMG)]
+                extra += ["--det", det_path]
             cfg["extra"] = extra
         elif target == "attr":
             cfg["base"] = online
@@ -314,7 +309,7 @@ def _train_cfg(ctx, target, mode="finetune", epochs=None, close_mosaic_pct=None,
         cfg["out"] = out
         if target == "gate" and det_online:
             det_path = str(ctx["models"] / det_online)
-            cfg["extra"] = [*cfg["extra"], "--det", det_path, "--e2e-det", det_path]
+            cfg["extra"] = [*cfg["extra"], "--det", det_path]
 
     if epochs is not None:
         ep = max(1, min(500, int(epochs)))
@@ -1365,16 +1360,7 @@ def _update_split_incremental(reason="manual"):
         old_pos_val_set = set(old_pos_val)
         old_pos_seen = set(old.get("pos_seen") or [])
 
-        if old_pos_seen:
-            pos_pool = [r for r in cur_pos_rels if r not in old_pos_seen and r not in old_pos_val_set]
-        else:
-            # v1 -> v2 首次迁移：原考卷全部来自 首版模型精修图/，优先从非首版新增图抽取
-            pos_pool = [
-                r for r in cur_pos_rels
-                if r not in old_pos_val_set and not r.startswith("首版模型精修图/")
-            ]
-            if not pos_pool:
-                pos_pool = [r for r in cur_pos_rels if r not in old_pos_val_set]
+        pos_pool = [r for r in cur_pos_rels if r not in old_pos_seen and r not in old_pos_val_set]
 
         rnd_pos = random.Random(seed + new_ver)
         rnd_pos.shuffle(pos_pool)
@@ -1657,13 +1643,7 @@ def _resume_info(ctx, target, mode="finetune"):
         scan3_work = ctx.get("scan3_work", ctx["scan3"])
         ds_dir = (scan3_work / "studio_cache" / "flagship"
                   / f"det_ds_{_det_run_name(mode)}")
-        data_yaml = ds_dir / "data.yaml"
-        if not data_yaml.is_file():
-            legacy = (scan3_work / "studio_cache" / "flagship"
-                      / "det_v5_finetune" / "data.yaml")
-            if legacy.is_file():
-                data_yaml = legacy
-        if not last_pt.is_file() or not data_yaml.is_file():
+        if not (ds_dir / "data.yaml").is_file() or not pm.checkpoint_uses_sample_manifests(last_pt, ds_dir):
             return {"available": False, "epoch": 0, "total": 0, "path": "", "updated_at": 0.0, "exp_id": "", "ckpt_verified": False}
         rows = _det_epochs(ctx, mode=mode, since=0.0)
         ep = int(rows[-1]["epoch"]) if rows else 0
@@ -1679,7 +1659,7 @@ def _resume_info(ctx, target, mode="finetune"):
                 "exp_id": bound_exp_id, "ckpt_verified": bool(bound_exp_id)}
     ckpt = _resume_ckpt_path(target, mode=mode)
     meta_p = ckpt.with_suffix(".json")
-    if not ckpt.is_file():
+    if not pm.checkpoint_uses_sample_manifests(ckpt):
         return {"available": False, "epoch": 0, "total": 0, "path": "", "updated_at": 0.0, "exp_id": "", "ckpt_verified": False}
     ep = total = 0
     updated_at = 0.0

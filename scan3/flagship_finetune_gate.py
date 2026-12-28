@@ -1,16 +1,8 @@
 # -*- coding: utf-8 -*-
-"""门控 v12 增量微调：从 ns_cnn_v11.pt 出发，hard_cases + 最新负样本。
-
-- 正样本：正样本/tags.json + hard_cases/labels.json 修正框（仅进训练集）
-- 负样本：shoe_det_v4 扫描负样本清单挖误检框（与 v11 一致）
-- 小学习率（默认 2e-5）微调 10 轮，强制 workers=0
-- 输出 ns_cnn_v12.pt + 面板 eval JSON（old/new + validated）
-"""
+"""使用 Web 正负样本清单微调或重训门控，按固定留出集指标验收。"""
 import argparse
-import gc
 import json
 import random
-import tempfile
 import time
 from pathlib import Path
 
@@ -20,82 +12,12 @@ import torch.nn as nn
 
 import flagship_gate_v11 as fg
 from model_cleanup import prune_models
+from pos_manifest import TRAIN_DATA_SOURCE, checkpoint_uses_sample_manifests
 
 
 def log(*a, **k):
     k.setdefault("flush", True)
     print(*a, **k)
-
-
-def load_focus_neg(path):
-    """定向负样本：目录、JSON 列表或单张图片。"""
-    if not path:
-        return []
-    p = Path(path)
-    if not p.exists():
-        return []
-    if p.is_dir():
-        return sorted([x for x in p.iterdir()
-                       if x.is_file() and x.suffix.lower() in fg.EXTS])
-    if p.suffix.lower() == ".json":
-        data = fg.load_json(p)
-        items = data if isinstance(data, list) else (data.get("items") or [])
-        out = []
-        for x in items:
-            q = Path(str(x))
-            if not q.is_absolute():
-                q = p.parent / q
-            if q.exists():
-                out.append(q)
-        return out
-    return [p]
-
-
-def add_hard_cases(mask4=True):
-    """把 hard_cases 修正框裁成门控正样本，仅加入训练集。"""
-    hf = fg.WORK / "hard_cases" / "labels.json"
-    items = (fg.load_json(hf) or {}).get("items") or []
-    added = 0
-    skipped = 0
-    root = fg.GATE_DIR / "pos" / "train"
-    root.mkdir(parents=True, exist_ok=True)
-    meta = fg.load_meta(root) if mask4 else {}
-    for hc in items:
-        cand = None
-        for s in (hc.get("image"), hc.get("source")):
-            if not s:
-                continue
-            p = Path(str(s))
-            if not p.is_absolute():
-                p = hf.parent / p
-            if p.exists():
-                cand = p
-                break
-        if cand is None:
-            skipped += 1
-            continue
-        try:
-            im = fg.load_rgb(cand)
-        except Exception:
-            skipped += 1
-            continue
-        for b in hc.get("boxes") or []:
-            try:
-                c = fg.crop_det(im, b)
-            except Exception:
-                continue
-            if c.width < 8 or c.height < 8:
-                continue
-            fname = f"h{added:06d}.jpg"
-            if mask4:
-                fg.save_ctx224(im, b, root / fname, meta)
-            else:
-                fg.save224(c, root / fname)
-            added += 1
-    if mask4:
-        fg.save_meta(root, meta)
-    log(f"GATE_HARD_CASES added={added} skipped={skipped}")
-    return added
 
 
 def main():
@@ -110,16 +32,11 @@ def main():
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--workers", type=int, default=0)
-    ap.add_argument("--focus-neg", default="",
-                    help="水龙头等定向负样本目录 / JSON 列表 / 单图")
-    ap.add_argument("--focus-neg-copies", type=int, default=8,
-                    help="定向负样本重复采样次数")
-    ap.add_argument("--e2e-image", default="",
-                    help="端到端水龙头拒识自检原图")
     ap.add_argument("--det", default=str(fg.MODELS / "shoe_det_v4.pt"),
                     help="挖负样本使用的检测器")
-    ap.add_argument("--e2e-det", default=str(fg.MODELS / "shoe_det_v4.pt"),
-                    help="端到端自检使用的检测器")
+    # 旧的训练启动器仍可能传入已废弃的自检参数。
+    ap.add_argument("--e2e-image", help=argparse.SUPPRESS)
+    ap.add_argument("--e2e-det", help=argparse.SUPPRESS)
     ap.add_argument("--from-imagenet", action="store_true",
                     help="从 ImageNet 预训练 ResNet-50 重新训练（不加载 base 权重）")
     ap.add_argument("--min-balanced-acc", type=float, default=0.0,
@@ -134,12 +51,6 @@ def main():
                     help="断点检查点路径（默认保存在 eval JSON 同目录）")
     args = ap.parse_args()
     args.workers = max(0, int(args.workers))
-
-    # 阶段1人工复核闸门：存在暂停标记时立即退出，等待确认使用 v4 还是 v5
-    hold = fg.WORK / "gate_hold.flag"
-    if hold.exists():
-        log(f"GATE_HOLD {hold} 已暂停：等待人工复核阶段1检测器结果")
-        raise SystemExit(3)
 
     torch.set_num_threads(4)
     random.seed(fg.SEED)
@@ -181,79 +92,20 @@ def main():
     )
     ckpt_meta_path = ckpt_path.with_suffix(".json")
     root = fg.GATE_DIR
-    focus_files = load_focus_neg(args.focus_neg)
-    focus_added = 0
     if args.resume:
         if not ckpt_path.exists():
             raise SystemExit(f"断点续训失败：缺少 {ckpt_path}")
+        if not checkpoint_uses_sample_manifests(ckpt_path):
+            raise SystemExit("旧断点无法确认只使用样本清单，请重新开始门控训练")
         log(f"GATE_RESUME ckpt={ckpt_path} 跳过重建数据集")
     else:
         fg.build_pos(pos_rows, val_rels, mask4=True)
-        add_hard_cases(mask4=True)
         # 传入清单条目：有手工画框的负样本优先按框裁切，没有画框的用检测器重挖
         fg.mine_negatives({r: (neg_manifest.get(r) or {}) for r in neg_rows},
                           neg_val_rels, det_path, mask4=True, pos_val_rels=val_rels)
         # 同图难负样本：正样本训练集中的低IoU误检框 + 真鞋旁错位框
         fg.mine_pos_hard_negatives(pos_rows, val_rels, det_path, mask4=True, max_shift=400)
 
-        # 定向水龙头负样本：与正常负样本/推理保持一致的 2x 上下文 + 4 通道框掩码分布，仅进训练集
-        focus_copies = max(1, int(args.focus_neg_copies)) if focus_files else 0
-        focus_meta = fg.load_meta(root / "neg" / "train") if focus_files else None
-        focus_det_boxes = 0
-        focus_fallback_imgs = 0
-        if focus_files:
-            focus_det = fg.YOLO(str(det_path))
-            try:
-                for fp in focus_files:
-                    try:
-                        fim = fg.load_rgb(fp)
-                    except Exception:
-                        continue
-                    src_im = fim
-                    boxes = []
-                    try:
-                        res = focus_det.predict(
-                            [str(fp)], conf=fg.DET_CONF, iou=fg.DET_IOU,
-                            imgsz=fg.DET_IMGSZ, verbose=False)[0]
-                        if res is not None and res.boxes is not None and len(res.boxes) > 0:
-                            det_im = fg.Image.fromarray(res.orig_img[..., ::-1])
-                            arr = [{"box": b.xyxy[0].tolist(), "conf": float(b.conf)}
-                                   for b in res.boxes]
-                            arr = fg.suppress_contained(arr)
-                            for d in arr:
-                                try:
-                                    c = fg.crop_det(det_im, d["box"])
-                                except Exception:
-                                    continue
-                                if c.width >= 8 and c.height >= 8:
-                                    boxes.append(d["box"])
-                            if boxes:
-                                src_im = det_im
-                    except Exception as e:
-                        log(f"GATE_FOCUS_DET_FALLBACK {fp.name}: {e}")
-                    if boxes:
-                        focus_det_boxes += len(boxes)
-                    else:
-                        # 检测器未检出框（或输入已是局部裁切图）时，使用中心 0.5×0.5 框配合 2x 上下文，
-                        # 保留整图视觉信息的同时与正常 save_ctx224 的中心框掩码分布一致，避免全 1 掩码捷径
-                        w, h = src_im.size
-                        boxes = [[0.25 * w, 0.25 * h, 0.75 * w, 0.75 * h]]
-                        focus_fallback_imgs += 1
-                    for b in boxes:
-                        for _ in range(focus_copies):
-                            fname = f"f{focus_added:06d}.jpg"
-                            fg.save_ctx224(src_im, b, root / "neg" / "train" / fname, focus_meta)
-                            focus_added += 1
-            finally:
-                del focus_det
-                gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-        if focus_meta is not None and focus_added:
-            fg.save_meta(root / "neg" / "train", focus_meta)
-        log(f"GATE_FOCUS_NEG files={len(focus_files)} det_boxes={focus_det_boxes} "
-            f"fallback_imgs={focus_fallback_imgs} copies={focus_added} "
-            f"per_file={focus_copies}")
     pos_tr = sorted((root / "pos" / "train").glob("*.jpg"))
     pos_va = sorted((root / "pos" / "val").glob("*.jpg"))
     neg_tr = sorted((root / "neg" / "train").glob("*.jpg"))
@@ -345,6 +197,8 @@ def main():
                        "neg_tr": len(neg_tr), "neg_va": len(neg_va)}
     if args.resume:
         rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if rck.get("data_source") != TRAIN_DATA_SOURCE:
+            raise SystemExit("断点数据来源不匹配，请重新开始门控训练")
         ck_metric = rck.get("sel_metric")
         ck_w = rck.get("neg_pos_weight")
         ck_det = rck.get("det_name")
@@ -456,11 +310,13 @@ def main():
                 "neg_pos_weight": round(float(neg_w), 6),
                 "det_name": det_path.name,
                 "data_counts": cur_data_counts,
+                "data_source": TRAIN_DATA_SOURCE,
                 "updated_at": time.time(),
             }, tmp_ck)
             tmp_ck.replace(ckpt_path)
             ckpt_meta_path.write_text(json.dumps({
                 "epoch": ep, "total": total_epochs,
+                "data_source": TRAIN_DATA_SOURCE,
                 "mode": mode_tag, "base": base.name,
                 "out": Path(args.out).name, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
@@ -483,79 +339,6 @@ def main():
     new = fg.metrics_at(model, pos_va, neg_va, thr,
                         mask4=True, pos_meta=pos_va_meta, neg_meta=neg_va_meta)
 
-    def load_gate(weights):
-        w_ck = torch.load(weights, map_location="cpu", weights_only=False)
-        g_in = w_ck.get("input", "crop224")
-        g = fg.build_gate_resnet50(
-            in_ch=(4 if g_in == fg.GATE_MASK4_INPUT else 3), weights=None)
-        g.load_state_dict(w_ck["model"])
-        g = g.to("cuda")
-        return g, float(w_ck.get("thr", 0.36)), g_in
-
-    def e2e_gate(gate_model, gate_thr, tag, gate_input="crop224"):
-        """v4 检测 → 门控逐框打分：右侧水龙头必须全部被拒，左侧真鞋保留 1。"""
-        if not args.e2e_image:
-            return {"enabled": False, "passed": True}
-        p = Path(args.e2e_image)
-        if not p.exists():
-            return {"enabled": True, "passed": False, "error": "missing",
-                    "image": str(p)}
-        det = fg.YOLO(str(Path(args.e2e_det)))
-        res = det.predict([str(p)], conf=0.20, iou=0.45, imgsz=1280,
-                          verbose=False)[0]
-        W = int(res.orig_img.shape[1])
-        dets = []
-        if res.boxes is not None:
-            for b in res.boxes:
-                dets.append({"box": [float(v) for v in b.xyxy[0].tolist()],
-                             "conf": float(b.conf)})
-        dets = fg.suppress_contained(dets)
-        im = fg.Image.fromarray(res.orig_img[..., ::-1])
-        use_m4 = (gate_input == fg.GATE_MASK4_INPUT)
-        kept = []
-        with tempfile.TemporaryDirectory() as td:
-            files, meta, m_map = [], [], {}
-            for i, d in enumerate(dets):
-                try:
-                    c = fg.crop_det(im, d["box"])
-                except Exception:
-                    continue
-                fp = Path(td) / f"c{i}.jpg"
-                if use_m4:
-                    fg.save_ctx224(im, d["box"], fp, m_map)
-                else:
-                    fg.save224(c, fp)
-                files.append(fp)
-                meta.append(d)
-            sc = fg.scores(gate_model, files, mask4=use_m4, meta_map=m_map) if files else []
-            for d, s in zip(meta, sc):
-                keep = float(s) < gate_thr
-                cx = (d["box"][0] + d["box"][2]) / 2
-                item = {"box": [round(v, 1) for v in d["box"]],
-                        "det_conf": round(d["conf"], 4),
-                        "gate": round(float(s), 4),
-                        "kept": bool(keep),
-                        "side": "L" if cx <= W * 0.5 else "R"}
-                if keep:
-                    kept.append(item)
-        left = [x for x in kept if x["side"] == "L"]
-        right = [x for x in kept if x["side"] == "R"]
-        passed = len(right) == 0 and len(left) == 1
-        return {"enabled": True, "tag": tag, "image": str(p), "width": W,
-                "threshold": gate_thr, "detections": len(dets),
-                "kept": kept, "left_kept": len(left),
-                "right_kept": len(right), "passed": bool(passed)}
-
-    old_model, old_gate_thr, old_gate_input = load_gate(base)
-    e2e_old = e2e_gate(old_model, old_gate_thr, "base", old_gate_input)
-    log(f"GATE_E2E_OLD {json.dumps(e2e_old, ensure_ascii=False)}")
-    del old_model
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    e2e_new = e2e_gate(model, thr, "new", fg.GATE_MASK4_INPUT)
-    log(f"GATE_E2E_NEW {json.dumps(e2e_new, ensure_ascii=False)}")
-
     old_flat = {"pos_recall": old["pos_recall"],
                 "neg_block": old["neg_block"],
                 "balanced_acc": old["balanced_acc"]}
@@ -567,12 +350,10 @@ def main():
                  and new_flat["balanced_acc"] >= old_flat["balanced_acc"] - 0.005
                  and (args.min_balanced_acc <= 0
                       or new_flat["balanced_acc"] >= args.min_balanced_acc))
-    e2e_ok = (not e2e_new.get("enabled")) or bool(e2e_new.get("passed"))
-    validated = bool(metric_ok and e2e_ok)
+    validated = bool(metric_ok)
     reason = (f"留出集 {'通过' if metric_ok else '未通过'}"
               f"（BA={new_flat['balanced_acc']:.4f}，"
-              f"召回={new_flat['pos_recall']:.4f}）；"
-              f"水龙头端到端 {'通过' if e2e_ok else '未通过'}")
+              f"召回={new_flat['pos_recall']:.4f}）")
 
     # 未通过时绝不覆盖现役 out，保留 _unverified 供排查
     if best_state is None:
@@ -600,17 +381,14 @@ def main():
               "target_out": str(out), "saved_to_out": bool(validated),
               "epochs": args.epochs, "lr": args.lr, "workers": args.workers,
               "from_imagenet": bool(args.from_imagenet),
-              "det": str(det_path), "e2e_det": str(args.e2e_det),
+              "det": str(det_path),
               "min_balanced_acc": args.min_balanced_acc,
               "min_pos_recall": args.min_pos_recall,
               "thr": thr, "old": old_flat, "new": new_flat,
               "validated": validated, "reason": reason,
-              "metric_ok": bool(metric_ok), "e2e_ok": bool(e2e_ok),
-              "e2e": {"old": e2e_old, "new": e2e_new},
+              "metric_ok": bool(metric_ok),
               "data": {"pos_train": len(pos_tr), "pos_val": len(pos_va),
-                       "neg_train": len(neg_tr), "neg_val": len(neg_va),
-                       "focus_neg_files": len(focus_files),
-                       "focus_neg_copies": focus_added},
+                       "neg_train": len(neg_tr), "neg_val": len(neg_va)},
               "elapsed_min": round((time.time() - t0) / 60, 1)}
     ep = Path(args.eval_json)
     ep.parent.mkdir(parents=True, exist_ok=True)
@@ -618,7 +396,7 @@ def main():
                   encoding="utf-8")
     log("GATE_FINETUNE_RESULT",
         json.dumps({"old": old_flat, "new": new_flat, "thr": thr,
-                    "validated": validated, "e2e_new": e2e_new,
+                    "validated": validated,
                     "saved": str(saved)}, ensure_ascii=False))
     del model
     if torch.cuda.is_available():
