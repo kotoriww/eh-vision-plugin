@@ -43,30 +43,60 @@ def train(args):
     np.random.seed(fa.SEED)
     torch.manual_seed(fa.SEED)
 
+    fa.POS = Path(args.pos).parent
     mode_tag = "retrain" if args.from_imagenet else "finetune"
     ckpt_path = Path(args.ckpt) if args.ckpt else (
         Path(args.eval_json).with_name(f"attr_last_ckpt_{mode_tag}.pt")
     )
     ckpt_meta_path = ckpt_path.with_suffix(".json")
-    if args.resume and not checkpoint_uses_sample_manifests(ckpt_path):
-        raise SystemExit("断点缺失或无法确认只使用样本清单，请重新开始属性训练")
-
     base = Path(args.base)
     if not base.exists():
         raise SystemExit(f"缺少起点权重 {base}")
+
+    if args.resume:
+        if not checkpoint_uses_sample_manifests(ckpt_path):
+            raise SystemExit("断点缺失或无法确认只使用样本清单，请重新开始属性训练")
+        rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if rck.get("data_source") != TRAIN_DATA_SOURCE:
+            raise SystemExit("断点数据来源不匹配，请重新开始属性训练")
+        ck_ds_fp = rck.get("dataset_fingerprint")
+        cached = fa.inspect_attr_cache(smoke=args.smoke, for_resume=bool(ck_ds_fp))
+        if not cached.get("valid"):
+            raise SystemExit(f"断点续训已中止：当前属性数据集缓存不完整 ({cached.get('reason')})，请重新开始训练")
+        if ck_ds_fp and ck_ds_fp != cached["cache_version"]:
+            raise SystemExit("断点续训已中止：检查点数据集缓存指纹与当前缓存不一致，请重新开始训练")
+        meta = cached["meta"]
+        meta["dataset_fingerprint"] = cached["cache_version"]
+        meta["dataset_inputs_fp"] = cached["inputs_fingerprint"]
+        meta["dataset_files_fp"] = cached["files_fingerprint"]
+        meta["cache_reused"] = True
+        log(f"ATTR_RESUME ckpt={ckpt_path} cache_valid=True fp={cached['inputs_fingerprint'][:12]} 跳过重建数据集")
+    else:
+        meta = fa.build_data(
+            rebuild=args.rebuild,
+            smoke=args.smoke,
+            db_path=getattr(args, "db", ""),
+            pose_batch=args.pose_batch,
+        )
+    train_items, val_items = meta["train"], meta["val"]
+    if not train_items or not val_items:
+        raise SystemExit("属性训练/验证集为空")
+    if args.smoke:
+        args.epochs = min(args.epochs, 1)
+    log(f"ATTR_FINETUNE_DATA train={len(train_items)} val={len(val_items)} "
+        f"hard_total={meta.get('hard_total')} skipped={meta.get('skipped')} "
+        f"hard_w={args.hard_weight} full_mode={args.full_mode} "
+        f"cache_reused={bool(meta.get('cache_reused'))}")
+    if args.build_only:
+        log(f"ATTR_BUILD_ONLY_DONE dir={fa.attr_dataset_dir(smoke=args.smoke)} "
+            f"cache_version={str(meta.get('dataset_fingerprint') or '')[:25]}")
+        return
+
     ck = torch.load(base, map_location="cpu", weights_only=False)
     if ck.get("arch") not in (None, "convnext_base_dualpose"):
         raise SystemExit(f"起点权重架构不匹配: {ck.get('arch')}")
     thresholds = ck.get("thresholds", {"conf": 0.5, "margin": 0.05,
                                        "g": 0.5, "fish": 0.5})
-
-    meta = fa.build_data(rebuild=False, smoke=False, db_path=getattr(args, "db", ""))
-    train_items, val_items = meta["train"], meta["val"]
-    if not train_items or not val_items:
-        raise SystemExit("属性训练/验证集为空")
-    log(f"ATTR_FINETUNE_DATA train={len(train_items)} val={len(val_items)} "
-        f"hard_total={meta.get('hard_total')} skipped={meta.get('skipped')} "
-        f"hard_w={args.hard_weight} full_mode={args.full_mode}")
 
     compare_path = Path(args.compare_to) if args.compare_to else base
     if not compare_path.exists():
@@ -132,11 +162,6 @@ def train(args):
         Path(args.eval_json).stem + "_epochs.jsonl")
     cur_data_counts = {"train": len(train_items), "val": len(val_items)}
     if args.resume:
-        if not ckpt_path.exists():
-            raise SystemExit(f"断点续训失败：缺少 {ckpt_path}")
-        rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if rck.get("data_source") != TRAIN_DATA_SOURCE:
-            raise SystemExit("断点数据来源不匹配，请重新开始属性训练")
         ck_mode = rck.get("mode")
         ck_base = rck.get("base")
         ck_counts = rck.get("data_counts")
@@ -280,6 +305,9 @@ def train(args):
                 "base": base.name,
                 "out": Path(args.out).name,
                 "data_counts": cur_data_counts,
+                "dataset_fingerprint": meta.get("dataset_fingerprint", ""),
+                "dataset_inputs_fp": meta.get("dataset_inputs_fp", ""),
+                "dataset_files_fp": meta.get("dataset_files_fp", ""),
                 "data_source": TRAIN_DATA_SOURCE,
                 "updated_at": time.time(),
             }, tmp_ck)
@@ -287,6 +315,7 @@ def train(args):
             ckpt_meta_path.write_text(json.dumps({
                 "epoch": ep, "total": total_epochs,
                 "data_source": TRAIN_DATA_SOURCE,
+                "dataset_fingerprint": meta.get("dataset_fingerprint", ""),
                 "mode": mode_tag, "base": base.name,
                 "out": Path(args.out).name, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
@@ -415,6 +444,14 @@ def main():
                     help="从断点检查点恢复训练")
     ap.add_argument("--ckpt", default="",
                     help="断点检查点路径（默认保存在 eval JSON 同目录）")
+    ap.add_argument("--build-only", action="store_true",
+                    help="只构建/复用属性数据集并做校验，不进入训练")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="强制重建属性数据集缓存")
+    ap.add_argument("--smoke", action="store_true",
+                    help="使用独立 smoke 缓存目录做小样本验证")
+    ap.add_argument("--pose-batch", type=int, default=fa.POSE_BATCH_DEFAULT,
+                    help="YOLO-Pose 批量推理大小（建议 4 或 8）")
     ap.set_defaults(soft_h=True)
     args = ap.parse_args()
     args.workers = max(0, int(args.workers))

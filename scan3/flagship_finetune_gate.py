@@ -68,6 +68,12 @@ def main():
                     help="从断点检查点恢复训练（跳过重建数据集）")
     ap.add_argument("--ckpt", default="",
                     help="断点检查点路径（默认保存在 eval JSON 同目录）")
+    ap.add_argument("--build-only", action="store_true",
+                    help="只构建/复用数据集并做校验，不进入训练")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="强制重建门控数据集缓存")
+    ap.add_argument("--smoke", action="store_true",
+                    help="使用独立 smoke 缓存目录做小样本验证")
     args = ap.parse_args()
     args.workers = max(0, int(args.workers))
 
@@ -76,14 +82,16 @@ def main():
     np.random.seed(fg.SEED)
     torch.manual_seed(fg.SEED)
     fg.POS = Path(args.pos).parent
-    fg.GATE_DIR.mkdir(parents=True, exist_ok=True)
+    neg_root = Path(args.neg).parent
+    fg.NEG = neg_root
+    root = fg.gate_dataset_dir(smoke=args.smoke)
+    root.mkdir(parents=True, exist_ok=True)
 
     split = pm.load_split_or_db(fg.SPLIT_F, db_path=args.db)
     val_rels = set(split.get("pos_val") or [])
     if not val_rels:
         raise SystemExit("缺少固定验证集切分（val_splits / flagship_split.json）")
     pos_rows = pm.load_manifest_or_db(args.pos, "pos", db_path=args.db)
-    neg_root = Path(args.neg).parent
     neg_manifest = pm.load_manifest_or_db(args.neg, "neg", db_path=args.db)
     neg_rows = [r for r in neg_manifest
                 if (neg_root / r).exists()
@@ -97,6 +105,16 @@ def main():
         rnd.shuffle(neg_rows)
         n_val = max(1, int(round(len(neg_rows) * fg.VAL_RATIO)))
         neg_val_rels = set(neg_rows[:n_val])
+    if args.smoke:
+        pos_val_pick = [r for r in pos_rows if r in val_rels][:8]
+        pos_tr_pick = [r for r in pos_rows if r not in val_rels][:24]
+        pos_rows = {r: pos_rows[r] for r in (pos_tr_pick + pos_val_pick)}
+        neg_val_pick = [r for r in neg_rows if r in neg_val_rels][:8]
+        neg_tr_pick = [r for r in neg_rows if r not in neg_val_rels][:24]
+        neg_rows = neg_tr_pick + neg_val_pick
+        neg_val_rels = {r for r in neg_rows if r in neg_val_rels}
+        args.epochs = min(args.epochs, 1)
+    neg_map = {r: (neg_manifest.get(r) or {}) for r in neg_rows}
 
     base = Path(args.base)
     if not base.exists():
@@ -110,20 +128,30 @@ def main():
         Path(args.eval_json).with_name(f"gate_last_ckpt_{mode_tag}.pt")
     )
     ckpt_meta_path = ckpt_path.with_suffix(".json")
-    root = fg.GATE_DIR
     if args.resume:
         if not ckpt_path.exists():
             raise SystemExit(f"断点续训失败：缺少 {ckpt_path}")
         if not checkpoint_uses_sample_manifests(ckpt_path):
             raise SystemExit("旧断点无法确认只使用样本清单，请重新开始门控训练")
-        log(f"GATE_RESUME ckpt={ckpt_path} 跳过重建数据集")
+        rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        if rck.get("data_source") != TRAIN_DATA_SOURCE:
+            raise SystemExit("断点数据来源不匹配，请重新开始门控训练")
+        if rck.get("det_name") and rck["det_name"] != det_path.name:
+            raise SystemExit(f"断点续训已中止：检查点检测器不一致 ({rck['det_name']} != {det_path.name})，请重新开始训练")
+        cache_info = fg.inspect_gate_cache(root, mask4=True)
+        ck_ds_fp = rck.get("dataset_fingerprint")
+        if ck_ds_fp:
+            if not cache_info.get("valid"):
+                raise SystemExit(f"断点续训已中止：当前门控数据集缓存不完整 ({cache_info.get('reason')})，请重新开始训练")
+            if cache_info.get("cache_version") != ck_ds_fp:
+                raise SystemExit("断点续训已中止：检查点数据集缓存指纹与当前缓存不一致，请重新开始训练")
+        log(f"GATE_RESUME ckpt={ckpt_path} cache_valid={cache_info.get('valid')} 跳过重建数据集")
     else:
-        fg.build_pos(pos_rows, val_rels, mask4=True)
-        # 传入清单条目：有手工画框的负样本优先按框裁切，没有画框的用检测器重挖
-        fg.mine_negatives({r: (neg_manifest.get(r) or {}) for r in neg_rows},
-                          neg_val_rels, det_path, mask4=True, pos_val_rels=val_rels)
-        # 同图难负样本：正样本训练集中的低IoU误检框 + 真鞋旁错位框
-        fg.mine_pos_hard_negatives(pos_rows, val_rels, det_path, mask4=True, max_shift=400)
+        cache_info = fg.prepare_gate_dataset(
+            pos_rows, val_rels, neg_map, neg_val_rels, det_path,
+            mask4=True, max_shift=(40 if args.smoke else 400),
+            smoke=args.smoke, rebuild=args.rebuild, dataset_dir=root,
+        )
 
     pos_tr = sorted((root / "pos" / "train").glob("*.jpg"))
     pos_va = sorted((root / "pos" / "val").glob("*.jpg"))
@@ -143,7 +171,11 @@ def main():
         if p.name in neg_tr_meta_raw:
             train_meta[str(p)] = neg_tr_meta_raw[p.name]
     log(f"GATE_FINETUNE_DATASET pos_train={len(pos_tr)} pos_val={len(pos_va)} "
-        f"neg_train={len(neg_tr)} neg_val={len(neg_va)} mask4=True")
+        f"neg_train={len(neg_tr)} neg_val={len(neg_va)} mask4=True "
+        f"cache_reused={bool(cache_info.get('reused'))}")
+    if args.build_only:
+        log(f"GATE_BUILD_ONLY_DONE dir={root} cache_version={cache_info.get('cache_version', '')[:25]}")
+        return
     train_items = [(p, 0.0) for p in pos_tr] + [(p, 1.0) for p in neg_tr]
     random.Random(fg.SEED).shuffle(train_items)
 
@@ -221,19 +253,13 @@ def main():
     cur_data_counts = {"pos_tr": len(pos_tr), "pos_va": len(pos_va),
                        "neg_tr": len(neg_tr), "neg_va": len(neg_va)}
     if args.resume:
-        rck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        if rck.get("data_source") != TRAIN_DATA_SOURCE:
-            raise SystemExit("断点数据来源不匹配，请重新开始门控训练")
         ck_metric = rck.get("sel_metric")
         ck_w = rck.get("neg_pos_weight")
-        ck_det = rck.get("det_name")
         ck_counts = rck.get("data_counts")
         if ck_metric != sel_metric_ver:
             raise SystemExit(f"断点续训已中止：检查点选模口径不一致 ({ck_metric} != {sel_metric_ver})，请重新开始训练")
         if ck_w is None or abs(float(ck_w) - neg_w) > 1e-3:
             raise SystemExit(f"断点续训已中止：检查点 neg_pos_weight 不一致 ({ck_w} != {neg_w:.4f})，请重新开始训练")
-        if ck_det and ck_det != det_path.name:
-            raise SystemExit(f"断点续训已中止：检查点检测器不一致 ({ck_det} != {det_path.name})，请重新开始训练")
         if ck_counts and ck_counts != cur_data_counts:
             raise SystemExit(f"断点续训已中止：检查点数据集规模不一致 ({ck_counts} != {cur_data_counts})，请重新开始训练")
         model.load_state_dict(rck["model"])
@@ -344,6 +370,9 @@ def main():
                 "neg_pos_weight": round(float(neg_w), 6),
                 "det_name": det_path.name,
                 "data_counts": cur_data_counts,
+                "dataset_fingerprint": cache_info.get("cache_version", ""),
+                "dataset_inputs_fp": cache_info.get("inputs_fingerprint", ""),
+                "dataset_files_fp": cache_info.get("files_fingerprint", ""),
                 "data_source": TRAIN_DATA_SOURCE,
                 "updated_at": time.time(),
             }, tmp_ck)
@@ -351,6 +380,7 @@ def main():
             ckpt_meta_path.write_text(json.dumps({
                 "epoch": ep, "total": total_epochs,
                 "data_source": TRAIN_DATA_SOURCE,
+                "dataset_fingerprint": cache_info.get("cache_version", ""),
                 "mode": mode_tag, "base": base.name,
                 "out": Path(args.out).name, "updated_at": time.time(),
             }, ensure_ascii=False), encoding="utf-8")
