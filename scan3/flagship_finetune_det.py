@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """使用 Web 样本清单微调或重训检测器，按留出集 mAP 和召回率验收。"""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+from functools import partial
 import gc
+import hashlib
 import json
+import os
 import random
 import shutil
 import time
@@ -24,6 +28,8 @@ from project_paths import LEGACY_WORK, SCAN3
 
 EXTS = fd.YOLO_EXTS
 MAX_SIDE = fd.MAX_SIDE
+DATASET_YAML = "train: images/train\nval: images/val\nnc: 1\nnames: ['shoe']\n"
+DATASET_CACHE_FILE = "build_fingerprint.json"
 
 
 def log(*a, **k):
@@ -185,6 +191,140 @@ def yolo_lines(boxes, w, h):
     return out
 
 
+def build_sample(dataset, job):
+    src, part, boxes, stems = job
+    for _ in range(2 if boxes is not None else 1):
+        try:
+            im, aw, ah = load_resized(src, with_dims=True)
+            break
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+    else:
+        return error
+    labels = "".join(yolo_lines(boxes, aw, ah)) if boxes is not None else ""
+    if boxes is not None and not labels:
+        return "empty_labels"
+    images = dataset / "images" / part
+    first = images / f"{stems[0]}.jpg"
+    with im:
+        error = save_jpeg(im, first)
+    if error:
+        first.unlink(missing_ok=True)
+        return f"save:{error}"
+    for stem in stems[1:]:
+        shutil.copyfile(first, images / f"{stem}.jpg")
+    for stem in stems:
+        (dataset / "labels" / part / f"{stem}.txt").write_text(labels, encoding="utf-8")
+    return None
+
+
+def build_fingerprint(jobs):
+    # 转码或框坐标规则变更时递增版本，旧数据集会重新构建。
+    digest = hashlib.sha256(f"v1|{MAX_SIDE}|{fd.JPEG_Q}|{DATASET_YAML}".encode("utf-8"))
+    for src, part, boxes, stems in jobs:
+        stat = Path(src).stat()
+        item = (os.path.abspath(src), stat.st_size, stat.st_mtime_ns, part, boxes, stems)
+        digest.update(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def dataset_files_fingerprint(dataset):
+    digest = hashlib.sha256()
+    for folder in ("images/train", "images/val", "labels/train", "labels/val"):
+        with os.scandir(dataset / folder) as scan:
+            for entry in sorted(scan, key=lambda item: item.name):
+                if not entry.is_file(follow_symlinks=False):
+                    raise OSError(f"训练缓存包含意外条目：{entry.path}")
+                stat = entry.stat(follow_symlinks=False)
+                item = (folder, entry.name, stat.st_size, stat.st_mtime_ns)
+                digest.update(json.dumps(item, separators=(",", ":")).encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def dataset_cache_matches(dataset, fingerprint):
+    try:
+        cache = json.loads((dataset / DATASET_CACHE_FILE).read_text(encoding="utf-8"))
+        return (isinstance(cache, dict)
+                and cache.get("inputs") == fingerprint
+                and (dataset / "data.yaml").read_text(encoding="utf-8") == DATASET_YAML
+                and (dataset / DETECTOR_DATA_SOURCE_FILE).read_text(encoding="utf-8") == TRAIN_DATA_SOURCE
+                and cache.get("files") == dataset_files_fingerprint(dataset))
+    except (OSError, ValueError):
+        return False
+
+
+def prepare_dataset(dataset, args, pos_jobs, neg_jobs, pos_train_count, neg_val_count):
+    if dataset.resolve() != dataset.parent.resolve() / dataset.name:
+        raise RuntimeError(f"检测器缓存目录无效：{dataset}")
+    started = time.monotonic()
+    jobs = pos_jobs + neg_jobs
+    pos_count = sum(len(stems) for _, _, _, stems in pos_jobs)
+    hard_dup = pos_count - len(pos_jobs)
+    neg_train_count = len(neg_jobs) - neg_val_count
+    neg_failed = 0
+    try:
+        fingerprint = build_fingerprint(jobs)
+    except OSError:
+        # 保留原有的单张图片失败信息，而不是在指纹读取时提前退出。
+        fingerprint = None
+    if fingerprint and dataset_cache_matches(dataset, fingerprint):
+        # 新训练仍需要新的断点，复用图片不等于继续使用旧训练状态。
+        if not args.build_only:
+            (dataset / DETECTOR_DATA_SOURCE_FILE).touch()
+        log(f"DET_DATASET_REUSE images={pos_count + len(neg_jobs)} elapsed={time.monotonic()-started:.1f}s")
+    else:
+        if dataset.exists():
+            shutil.rmtree(dataset)
+        for folder in ("images/train", "images/val", "labels/train", "labels/val"):
+            (dataset / folder).mkdir(parents=True, exist_ok=True)
+
+        workers = min(8, os.cpu_count() or 1)
+        log(f"DET_POS_BUILD_START total={len(pos_jobs)} workers={workers}")
+        build = partial(build_sample, dataset)
+        failed = []
+        written = 0
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="det-build") as pool:
+            for done, (job, error) in enumerate(zip(pos_jobs, pool.map(build, pos_jobs)), 1):
+                if error:
+                    failed.append((job[0], error))
+                else:
+                    written += len(job[3])
+                if done % 400 == 0 or done == len(pos_jobs):
+                    log(f"  pos built {written}/{pos_count} · sources={done}/{len(pos_jobs)} "
+                        f"failed={len(failed)} elapsed={time.monotonic()-started:.1f}s")
+            if failed:
+                for src, why in failed[:20]:
+                    log(f"  POS_FAIL {src} :: {why}")
+                raise RuntimeError(f"正样本构建不完整: built={written} "
+                                   f"expected={pos_count} failed={len(failed)}")
+
+            if neg_jobs:
+                log(f"DET_NEG_BUILD_START train={neg_train_count} val={neg_val_count}")
+            for done, (job, error) in enumerate(zip(neg_jobs, pool.map(build, neg_jobs)), 1):
+                if error:
+                    neg_failed += 1
+                    log(f"  NEG_FAIL {job[0]} :: {error}")
+                if done % 200 == 0 or done == len(neg_jobs):
+                    log(f"DET_NEG_BUILD_PROGRESS {done}/{len(neg_jobs)} "
+                        f"written={done-neg_failed} failed={neg_failed}")
+        if args.strict and neg_failed:
+            raise RuntimeError(f"负样本构建失败 {neg_failed} 张，已中止")
+        if fingerprint and not neg_failed and build_fingerprint(jobs) != fingerprint:
+            raise RuntimeError("构建数据集期间原图发生变化，请重新启动检测器训练")
+        (dataset / "data.yaml").write_text(DATASET_YAML, encoding="utf-8")
+        if fingerprint and not neg_failed:
+            cache = {"inputs": fingerprint, "files": dataset_files_fingerprint(dataset)}
+            (dataset / DATASET_CACHE_FILE).write_text(json.dumps(cache), encoding="utf-8")
+        (dataset / DETECTOR_DATA_SOURCE_FILE).write_text(TRAIN_DATA_SOURCE, encoding="utf-8")
+
+    neg_share = neg_train_count / max(1, pos_train_count + neg_train_count)
+    log(f"DET_FINETUNE_DATASET pos_images={pos_count} pos_train={pos_train_count} "
+        f"hard_dup={hard_dup} neg_train={neg_train_count} neg_share={neg_share:.3f} "
+        f"neg_val={neg_val_count} neg_failed={neg_failed}")
+    return pos_count, hard_dup
+
+
 def collect_rows(pos_manifest, db_path=""):
     """读取正样本清单及其检测难例标记（优先 SQLite）。"""
     pos_rows = []
@@ -305,6 +445,8 @@ def main():
         return 1 + (old_hard_dup.get(row["rel"], 0) if part == "train" else 0)
 
     run_name = str(args.run_name or "shoe_det_v5_full").strip() or "shoe_det_v5_full"
+    if Path(run_name).name != run_name or run_name in (".", ".."):
+        raise SystemExit("检测器运行目录名称无效")
     run_dir = fd.WORK / "det_runs" / run_name
     last_pt = run_dir / "weights" / "last.pt"
     ds = fd.WORK / f"det_ds_{run_name}"
@@ -326,54 +468,17 @@ def main():
         log(f"DET_RESUME last={last_pt} data={ds / 'data.yaml'} "
             f"pos_train={pos_cnt} neg_train={neg_train_copies} neg_val={len(neg_val)}")
     else:
-        if ds.exists():
-            shutil.rmtree(ds)
-        for sub in ("images/train", "images/val", "labels/train", "labels/val"):
-            (ds / sub).mkdir(parents=True, exist_ok=True)
-
-        idx = hard_dup = 0
+        pos_jobs = []
+        idx = 0
         pos_train_cnt = 0
-        failed = []
         for row in pos_rows:
             part = "val" if row["rel"] in val_rels else "train"
-            im = lines = err = None
-            for _ in range(2):
-                try:
-                    im, aw, ah = load_resized(row["path"], with_dims=True)
-                    lines = yolo_lines(row["boxes"], aw, ah)
-                    break
-                except Exception as ex:
-                    im = None
-                    err = f"{type(ex).__name__}: {ex}"
-            if im is None or not lines:
-                failed.append((row["rel"], err or "empty_labels"))
-                continue
-            # 只对训练集里明确标记为检测难例的照片做过采样。
             dup = row_copies(row, part)
-            for k in range(dup):
-                stem = f"p{idx:06d}"
-                serr = save_jpeg(im, ds / "images" / part / f"{stem}.jpg")
-                if serr:
-                    failed.append((row["rel"], "save:" + serr))
-                    break
-                (ds / "labels" / part / f"{stem}.txt").write_text(
-                    "".join(lines), encoding="utf-8")
-                idx += 1
-                hard_dup += int(k > 0)
-                if part == "train":
-                    pos_train_cnt += 1
-            if idx and idx % 400 < dup:
-                log(f"  pos built {idx} ...")
-            if idx % 200 == 0:
-                gc.collect()
-        pos_cnt = idx
-        expected_pos = sum(row_copies(x, "val" if x["rel"] in val_rels else "train")
-                           for x in pos_rows)
-        if failed or pos_cnt != expected_pos:
-            for rel, why in failed[:20]:
-                log(f"  POS_FAIL {rel} :: {why}")
-            raise RuntimeError(f"正样本构建不完整: built={pos_cnt} "
-                               f"expected={expected_pos} failed={len(failed)}")
+            stems = tuple(f"p{i:06d}" for i in range(idx, idx + dup))
+            pos_jobs.append((row["path"], part, row["boxes"], stems))
+            idx += dup
+            if part == "train":
+                pos_train_cnt += dup
 
         rnd = random.Random(fd.SEED)
         frozen_neg_val = set(split.get("neg_val") or [])
@@ -392,43 +497,13 @@ def main():
                                / (1.0 - neg_ratio))) if neg_ratio > 0 else 0
         neg_train = neg_train_pool[:target_neg]
         plan = [(row, "train") for row in neg_train] + [(row, "val") for row in neg_val]
-        nidx = 0
-        neg_failed = 0
-        if plan:
-            log(f"DET_NEG_BUILD_START train={len(neg_train)} val={len(neg_val)}")
-        for done, (row, part) in enumerate(plan):
-            if done and done % 200 == 0:
-                log(f"DET_NEG_BUILD_PROGRESS {done}/{len(plan)} "
-                    f"written={nidx} failed={neg_failed}")
-            try:
-                im = load_resized(row["path"])
-            except Exception as ex:
-                neg_failed += 1
-                log(f"  NEG_FAIL {row['rel']} :: {type(ex).__name__}: {ex}")
-                continue
-            serr = save_jpeg(im, ds / "images" / part / f"n{nidx:06d}.jpg")
-            if serr:
-                neg_failed += 1
-                log(f"  NEG_FAIL {row['rel']} :: save:{serr}")
-                continue
-            (ds / "labels" / part / f"n{nidx:06d}.txt").write_text(
-                "", encoding="utf-8")
-            nidx += 1
+        neg_jobs = [(row["path"], part, None, (f"n{idx:06d}",))
+                    for idx, (row, part) in enumerate(plan)]
+        pos_cnt, hard_dup = prepare_dataset(ds, args, pos_jobs, neg_jobs, pos_train_cnt, len(neg_val))
         neg_train_copies = len(neg_train)
-        neg_share = neg_train_copies / max(1, pos_train_cnt + neg_train_copies)
-        log(f"DET_FINETUNE_DATASET pos_images={pos_cnt} pos_train={pos_train_cnt} "
-            f"hard_dup={hard_dup} neg_train={neg_train_copies} "
-            f"neg_share={neg_share:.3f} neg_val={len(neg_val)} neg_failed={neg_failed}")
-        if args.strict and neg_failed:
-            raise RuntimeError(f"负样本构建失败 {neg_failed} 张，已中止")
         if args.build_only:
             log("DET_BUILD_ONLY done")
             return
-
-        (ds / "data.yaml").write_text(
-            "train: images/train\nval: images/val\nnc: 1\nnames: ['shoe']\n",
-            encoding="utf-8")
-        (ds / DETECTOR_DATA_SOURCE_FILE).write_text(TRAIN_DATA_SOURCE, encoding="utf-8")
 
     def det_val(weights):
         m = YOLO(str(weights)).val(data=str(ds / "data.yaml"),
